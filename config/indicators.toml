@@ -182,3 +182,8 @@ timeout_seconds = 5
 # Co-change partners per file: p90=24, max=58 in the last 30 commits.
 thresholds = { partial = 20, violation = 40 }
 evidence = "2607.01850 case study: change coupling aligns with practitioner-perceived friction"
+
+# Per-target overrides. A named target replaces only the listed thresholds for
+# the named indicator; targets with no entry keep the indicator values above.
+# Shape: [targets."repo-name"."indicator-id"] with numeric threshold values.
+[targets]
