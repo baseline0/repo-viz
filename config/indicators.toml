@@ -182,3 +182,17 @@ timeout_seconds = 5
 # Co-change partners per file: p90=24, max=58 in the last 30 commits.
 thresholds = { partial = 20, violation = 40 }
 evidence = "2607.01850 case study: change coupling aligns with practitioner-perceived friction"
+
+[[indicators]]
+id = "blocking_persistence"
+label = "Blocking persistence"
+glyph = "bug"
+position = 14
+colors = { verified = "#2dd4a7", na = "#64748b", partial = "#f59e0b", violation = "#f43f5e" }
+compute = "repo_viz.indicators.builtin:blocking_persistence"
+enabled = false
+triggers = ["render", "change"]
+timeout_seconds = 5
+# Starting signal counts from ADR-012, not calibrated or literature-derived values.
+thresholds = { partial = 1, violation = 3 }
+evidence = "2026-11-28 fleet-ops-api.service / work_items.db-journal incident; provisional thresholds, no calibration snapshot; structural class without a cited study"

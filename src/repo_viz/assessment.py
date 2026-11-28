@@ -51,6 +51,7 @@ class Antipattern:
     TIGHT_COUPLING = "tight_coupling"
     GLOBAL_STATE = "global_state"
     UNINJECTED_DEPENDENCY = "uninjected_dependency"
+    BLOCKING_PERSISTENCE = "blocking_persistence"
 
 
 class RefactorTier(StrEnum):
@@ -225,6 +226,8 @@ def detect_antipatterns(node: Node, findings: Sequence[AuditFinding]) -> tuple[s
         patterns.append(Antipattern.SATD_DEBT)
     if "security" in finding_indicators:
         patterns.append(Antipattern.SECURITY_SMELL)
+    if "blocking_persistence" in finding_indicators:
+        patterns.append(Antipattern.BLOCKING_PERSISTENCE)
     if "global_state" in node.tags:
         patterns.append(Antipattern.GLOBAL_STATE)
     if "uninjected_dependency" in node.tags:
