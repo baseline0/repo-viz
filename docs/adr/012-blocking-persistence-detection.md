@@ -7,36 +7,32 @@
 
 ## Decision
 
-repo-viz should be able to name the failure class behind the 2026-11-28 fleet-ops incident: a persistence call that can block an HTTP request without a bounded timeout, a connection owned longer than one operation, or a synchronous database call inside an `async def` handler.
+repo-viz should be able to name the failure class behind the 2026-11-28 fleet-ops incident: a persistence call that can block an HTTP request without a bounded budget, a connection owned longer than one operation, or a synchronous database call inside an asynchronous handler.
 
-The proposed shape follows ADR-005 (one config entry plus one pure evaluator, no renderer change) and ADR-008 (thresholds are context-specific and every result carries evidence):
+The proposed shape follows the fleet's established indicator conventions (ADR-005): one declared, **disabled-by-default** indicator with a pure evaluator and no change to rendering, with context-specific thresholds and evidence on every result (ADR-008). The indicator stays disabled until a producer supplies the signals and the thresholds have been calibrated on a real snapshot. Enabling it earlier would produce confident results from absent evidence.
 
-- one **disabled-by-default** slot in `config/indicators.toml` at the next free position (currently 13, so position 14): `id = "blocking_persistence"`, `compute = "repo_viz.indicators.builtin:blocking_persistence"`, `triggers = ["render", "change"]`, `timeout_seconds = 5`, `thresholds = { partial = 1, violation = 3 }`.
-- one evaluator in `src/repo_viz/indicators/builtin.py` returning `verified` / `partial` / `violation` / `na` from file-level tags, with `na` when the snapshot has no service-source evidence (never a false pass or a false violation).
-- one tag `BLOCKING_PERSISTENCE = "blocking_persistence"` in `Antipattern` (`src/repo_viz/assessment.py:43`), consumed by the existing smell path around `:208-233` so an audit report can carry the finding to `prepare-work-item` (ADR-011).
+## Evidence model
 
-The slot stays disabled until an AST producer supplies the signals and the thresholds are calibrated on a real snapshot. Enabling it earlier would produce confident results from absent evidence.
+The producer is a read-only static analysis of service source at snapshot time. repo-viz never opens a target database and never executes target code. It emits file-level findings with locators an operator can check; a node inherits a finding from its enclosing file. When the snapshot contains no service-source evidence, the result is `na` — never a false pass and never a false violation.
 
-## Signals
+The signals describe structural properties, not a particular driver or API:
 
-The producer is a read-only AST scan of service source during `--repo` snapshot construction. repo-viz never opens the target database and never executes target code. It emits file-level tags; symbol nodes inherit them through the existing `_node_path` mechanism.
+| Finding | Signal |
+|---|---|
+| Persistence inside a request handler | A database call reachable from a route handler |
+| Unbounded wait | A connection with no bounded busy budget |
+| Over-held connection | A connection created once and reused across requests |
+| Synchronous call in an asynchronous handler | Blocking database I/O in an async route |
+| Unbounded retry | A retry loop around database I/O with no deadline |
 
-| Tag | Signal | Evidence locator |
-|---|---|---|
-| `blocking_db_io_in_handler` | `sqlite3.connect` / `execute` / `commit` reachable from a function decorated with `@app.get/post/put/delete` or registered as a route | handler `file:line` |
-| `missing_db_timeout` | `sqlite3.connect(...)` with no `timeout=` and no `PRAGMA busy_timeout` | connect call `file:line` |
-| `long_lived_connection` | connection created at module scope or stored on `self` and reused across requests | assignment `file:line` |
-| `sync_db_in_async_handler` | synchronous DB call inside an `async def` route | call `file:line` |
-| `unbounded_db_retry` | `while True` or an uncappered retry loop around DB I/O with no deadline | loop `file:line` |
-
-A file with one signal is `partial`; three or more is `violation`. These are starting thresholds, not literature constants. The `evidence` string on the slot must name the incident (`fleet-ops-api.service`, 2026-11-28, `work_items.db-journal`) and the snapshot date used for calibration. ADR-006's literature supports structural indicators generally; there is no cited study for this specific class, so the incident is its primary evidence and the config must say so.
+A file with one signal is a partial finding; three or more is a violation. These are starting thresholds, not literature constants. Each result's evidence must name the incident and the snapshot used for calibration. ADR-006 supports structural indicators generally; there is no cited study for this specific class, so the incident is its primary evidence and the declaration must say so.
 
 ## Consequences
 
-- No new fleet package dependency and no renderer change; the indicator is derived data, like the other slots.
+- No new fleet package dependency and no renderer change; the indicator is derived data like the other slots.
 - Disabled by default means existing snapshots and CI envelopes do not change when this lands.
-- An `Antipattern` tag makes the class visible to `audit` and `prepare-work-item`, but repo-viz still does not create or dispatch work items (ADR-011).
-- False positives are plausible: a CLI script that opens SQLite without a timeout is not a request path. The producer must scope `blocking_db_io_in_handler` to route handlers, and every result must carry a `file:line` locator an operator can check.
+- Making the class visible to audit and work-item preparation does not make repo-viz create or dispatch work (ADR-011).
+- False positives are plausible: a command-line script that opens a database without a timeout is not a request path. The producer must scope the handler signal to request handlers and carry a locator on every result.
 
 ## Coordination, not duplication
 
@@ -49,7 +45,7 @@ This ADR proposes the persistence signals only. Before implementation, the owner
 
 ## Review triggers
 
-- A service in an active repo adds or changes a persistent connection.
-- The indicator producer is implemented or the `blocking_persistence` slot is enabled.
+- A service in an active repo adds or changes how it holds persistence.
+- The indicator is implemented or enabled.
 - Either referenced WorkItem changes status or scope.
-- The `Antipattern` enum or `audit` severity mapping changes.
+- The fleet's indicator or audit severity conventions change.
