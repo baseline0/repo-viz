@@ -95,6 +95,26 @@ def has_singleton_access(node: ast.AST) -> bool:
     return False
 
 
+def _function_has_injected_parameter(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Return True when a caller-facing annotation supplies a concrete dependency."""
+    args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+    if node.args.vararg:
+        args.append(node.args.vararg)
+    if node.args.kwarg:
+        args.append(node.args.kwarg)
+    return any(arg.annotation is not None and is_likely_class_instantiation(arg.annotation) for arg in args)
+
+
+def function_instantiation_tags(node: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
+    """Tag a function that directly constructs a dependency without injection."""
+    instantiations = sum(
+        1 for child in ast.walk(node) if isinstance(child, ast.Call) and is_likely_class_instantiation(child.func)
+    )
+    if instantiations and not _function_has_injected_parameter(node):
+        return frozenset({"uninjected_dependency", "tight_coupling"})
+    return frozenset()
+
+
 def _injectable_params(node: ast.ClassDef) -> list[str]:
     """Return the constructor parameters that could be supplied by a caller."""
     init_method = next(
@@ -163,6 +183,7 @@ def _function_tags(node: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[st
         tags.update({"global_state", "tight_coupling"})
     if has_singleton_access(node):
         tags.add("tight_coupling")
+    tags.update(function_instantiation_tags(node))
     return frozenset(tags)
 
 

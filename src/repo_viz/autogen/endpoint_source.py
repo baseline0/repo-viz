@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -350,12 +350,19 @@ def _self_attr(node: ast.expr) -> str | None:
 class _Sources:
     """The parsed modules of one generation run, read once each."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        source_factory: Callable[[str, Path], _Source] | None = None,
+        resolver: Callable[[str], Path] | None = None,
+    ) -> None:
         self._cache: dict[str, _Source] = {}
+        self._source_factory = source_factory or _Source
+        self._resolver = resolver or resolve_module_file
 
     def load(self, module: str, file: Path | None = None) -> _Source:
         if module not in self._cache:
-            self._cache[module] = _Source(module, file if file is not None else resolve_module_file(module))
+            resolved = file if file is not None else self._resolver(module)
+            self._cache[module] = self._source_factory(module, resolved)
         return self._cache[module]
 
     def option_alias(self, src: _Source, annotation: str, param: str, where: str) -> ast.Call:

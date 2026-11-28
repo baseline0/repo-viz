@@ -109,3 +109,37 @@ class OrderProcessor:
     parsed = parse_source(source, module_id="order.py")
     cls_node = next(node for node in parsed.nodes if node.id == "order.py::OrderProcessor")
     assert "uninjected_dependency" not in cls_node.tags
+
+
+def test_function_probe_flags_direct_instantiation_without_injection() -> None:
+    source = """\
+def handle(request_id: str):
+    store = OrderRepository()
+    return store.save(request_id)
+"""
+    parsed = parse_source(source, module_id="handler.py")
+    function = next(node for node in parsed.nodes if node.id == "handler.py::handle")
+    assert "uninjected_dependency" in function.tags
+    assert "tight_coupling" in function.tags
+
+
+def test_function_probe_permits_an_injected_parameter() -> None:
+    source = """\
+def handle(store: OrderRepository, request_id: str):
+    return store.save(request_id)
+"""
+    parsed = parse_source(source, module_id="handler.py")
+    function = next(node for node in parsed.nodes if node.id == "handler.py::handle")
+    assert "uninjected_dependency" not in function.tags
+    assert "tight_coupling" not in function.tags
+
+
+def test_function_probe_ignores_excluded_value_types() -> None:
+    source = """\
+def handle(raw: str):
+    path = Path(raw)
+    return str(path)
+"""
+    parsed = parse_source(source, module_id="handler.py")
+    function = next(node for node in parsed.nodes if node.id == "handler.py::handle")
+    assert "uninjected_dependency" not in function.tags
