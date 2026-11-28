@@ -7,11 +7,11 @@ from dataclasses import replace
 from pathlib import Path
 
 from repo_viz.assessment import DEFAULT_INDICATOR_CONFIG, Antipattern, detect_antipatterns
-from repo_viz.audit import AuditFinding
+from repo_viz.audit import audit_component
 from repo_viz.indicators.builtin import blocking_persistence
 from repo_viz.indicators.producers import blocking_persistence_from_source, blocking_persistence_values
 from repo_viz.indicators.registry import validate_config
-from repo_viz.indicators.spec import EvaluationContext, State, load_config
+from repo_viz.indicators.spec import EvaluationContext, IndicatorResult, State, load_config
 from repo_viz.model import GraphSnapshot, Node, NodeKind
 from repo_viz.operations import collect_metrics
 
@@ -43,6 +43,54 @@ async def write_item():
     conn = sqlite3.connect("work_items.db", timeout=1)
     while True:
         conn.execute("insert into items values (1)")
+"""
+
+_SCOPE_LOCAL_BOUND = """\
+import sqlite3
+from myapp import app
+
+@app.get("/one")
+def one():
+    conn = sqlite3.connect("one.db")
+    conn.set_busy_timeout(5000)
+    return conn.execute("select 1").fetchall()
+
+@app.get("/two")
+def two():
+    other = sqlite3.connect("two.db")
+    return other.execute("select 1").fetchall()
+"""
+
+_SLEEP_RETRY = """\
+import sqlite3
+from time import monotonic, sleep
+from myapp import app
+
+@app.post("/sleep")
+def write_sleep():
+    conn = sqlite3.connect("work.db", timeout=1)
+    while True:
+        conn.execute("insert into items values (1)")
+        sleep(0.1)
+
+@app.post("/deadline")
+def write_deadline():
+    conn = sqlite3.connect("work.db", timeout=1)
+    end = monotonic() + 2
+    while monotonic() < end:
+        conn.execute("insert into items values (1)")
+"""
+
+_REGISTERED_HANDLER = """\
+import sqlite3
+from myapp import app
+
+def load_items():
+    conn = sqlite3.connect("work.db", timeout=1)
+    return conn.execute("select 1").fetchall()
+
+app.add_api_route("/work-items", load_items)
+app.add_api_route("/alias", endpoint=load_items)
 """
 
 
@@ -80,6 +128,25 @@ def test_async_handler_and_unbounded_retry_are_detected() -> None:
     assert "sync_db_in_async_handler" in signals
     assert "unbounded_db_retry" in signals
     assert "missing_db_timeout" not in signals
+
+
+def test_busy_budget_is_scoped_to_its_connect_and_scope() -> None:
+    findings = blocking_persistence_from_source(_SCOPE_LOCAL_BOUND)
+    assert ("missing_db_timeout", 6) not in findings
+    assert ("missing_db_timeout", 12) in findings
+    assert ("persistence_in_request_handler", 12) in findings
+
+
+def test_sleep_is_not_a_retry_deadline() -> None:
+    findings = blocking_persistence_from_source(_SLEEP_RETRY)
+    assert ("unbounded_db_retry", 8) in findings
+    assert ("unbounded_db_retry", 16) not in findings
+
+
+def test_registration_call_marks_a_handler_without_a_decorator() -> None:
+    findings = blocking_persistence_from_source(_REGISTERED_HANDLER)
+    assert ("persistence_in_request_handler", 5) in findings
+    assert not any(signal == "missing_db_timeout" for signal, _ in findings)
 
 
 def test_source_is_parsed_never_executed() -> None:
@@ -144,17 +211,33 @@ def test_symbol_nodes_inherit_the_file_signal() -> None:
     assert "pkg/api.py:5 signal" in blocking_persistence(symbol, context).evidence
 
 
-def test_finding_maps_to_antipattern_without_creating_work() -> None:
+def test_emission_path_maps_a_violation_to_an_antipattern_without_creating_work() -> None:
     node = _file_node("pkg/api.py")
-    finding = AuditFinding(
-        indicator_id="blocking_persistence",
-        state=State.VIOLATION,
-        severity="high",
-        value=3,
-        evidence="pkg/api.py:5 persistence_in_request_handler",
-        action="Investigate this indicator.",
+    context = _context(
+        node,
+        blocking_persistence={"pkg/api.py": 3.0},
+        blocking_persistence_locators={"pkg/api.py": "pkg/api.py:5 persistence_in_request_handler"},
     )
-    assert Antipattern.BLOCKING_PERSISTENCE in detect_antipatterns(node, [finding])
+    evaluation = blocking_persistence(node, context)
+    assert evaluation.state is State.VIOLATION
+    result = IndicatorResult(
+        "blocking_persistence",
+        node.id,
+        "render",
+        evaluation.state,
+        evaluation.value,
+        evaluation.evidence,
+        "2026-11-28T00:00:00+00:00",
+    )
+    report = audit_component(context.graph, (result,), node.id)
+
+    assert [finding.indicator_id for finding in report.findings] == ["blocking_persistence"]
+    finding = report.findings[0]
+    assert finding.severity == "high"
+    assert "2026-11-28" in finding.evidence
+    assert "pkg/api.py:5 persistence_in_request_handler" in finding.evidence
+    assert finding.action == "Bound the persistence wait and shorten the connection's lifetime."
+    assert Antipattern.BLOCKING_PERSISTENCE in detect_antipatterns(node, report.findings)
 
 
 def test_shipped_slot_is_disabled_and_result_envelopes_are_unchanged(tmp_path: Path) -> None:

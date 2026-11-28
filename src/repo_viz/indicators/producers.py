@@ -4,6 +4,7 @@
 
 - ``satd_from_source`` — pure tokenize-based counter of debt markers in comments.
 - ``satd_counts`` — maps repo-relative file paths to marker counts.
+- ``blocking_persistence_from_source`` — bounded, scope-local detector for blocking persistence.
 """
 
 from __future__ import annotations
@@ -18,13 +19,15 @@ from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 
-from repo_viz.classify import EGRESS_SIGNATURES, is_ingress_decorator
+from repo_viz.classify import EGRESS_SIGNATURES, is_ingress_decorator, is_ingress_registration
 
 _MARKER = re.compile(r"\b(TODO|FIXME|HACK|XXX|BUG)\b")
 _DB_PREFIXES = EGRESS_SIGNATURES["db"]
 _DB_METHODS = frozenset({"execute", "executemany", "executescript", "commit", "rollback", "cursor", "close"})
 _BOUNDED_KEYWORDS = frozenset({"timeout", "busy_timeout", "connect_timeout", "deadline"})
-_RETRY_BOUNDS = frozenset({"sleep", "deadline", "monotonic"})
+_DB_BOUNDS = frozenset({"busy_timeout", "set_busy_timeout"})
+_DEADLINE_CALLS = frozenset({"monotonic", "perf_counter"})
+_DEADLINE_KEYWORDS = frozenset({"deadline", "timeout", "max_attempts", "max_wait"})
 
 
 def satd_from_source(source: str) -> int:
@@ -92,6 +95,69 @@ def _matches_db_prefix(dotted: str) -> bool:
     return any(dotted == prefix.rstrip(".") or dotted.startswith(prefix) for prefix in _DB_PREFIXES)
 
 
+def _local_nodes(scope: ast.AST) -> Iterable[ast.AST]:
+    """Yield nodes owned by ``scope``, excluding nested function and class bodies."""
+    yield scope
+    for child in ast.iter_child_nodes(scope):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        yield from _local_nodes(child)
+
+
+def _is_connect(call: ast.Call) -> bool:
+    return _dotted_name(call.func).split(".")[-1] == "connect"
+
+
+def _bound_connects(scope: ast.AST) -> set[int]:
+    """Connect-call identities in one scope that carry an explicit bounded wait."""
+    nodes = tuple(_local_nodes(scope))
+    bindings: dict[str, set[int]] = {}
+    bounded: set[int] = set()
+    for node in nodes:
+        if (
+            isinstance(node, ast.Call)
+            and _is_connect(node)
+            and {keyword.arg for keyword in node.keywords} & _BOUNDED_KEYWORDS
+        ):
+            bounded.add(id(node))
+        if (
+            isinstance(node, (ast.Assign, ast.AnnAssign))
+            and isinstance(node.value, ast.Call)
+            and _is_connect(node.value)
+        ):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    bindings.setdefault(target.id, set()).add(id(node.value))
+    for node in nodes:
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr not in _DB_BOUNDS:
+            continue
+        receiver = node.func.value
+        if isinstance(receiver, ast.Call) and _is_connect(receiver):
+            bounded.add(id(receiver))
+        elif isinstance(receiver, ast.Name):
+            bounded.update(bindings.get(receiver.id, ()))
+    return bounded
+
+
+def _registered_handlers(scope: ast.AST) -> set[str]:
+    """Function names passed to framework route-registration calls in one scope."""
+    names: set[str] = set()
+    for node in _local_nodes(scope):
+        if not isinstance(node, ast.Call) or not is_ingress_registration(_dotted_name(node.func)):
+            continue
+        for argument in node.args[1:]:
+            if isinstance(argument, ast.Name):
+                names.add(argument.id)
+                break
+        for keyword in node.keywords:
+            if keyword.arg in {"endpoint", "handler", "func"} and isinstance(keyword.value, ast.Name):
+                names.add(keyword.value.id)
+    return names
+
+
 def _db_variables(tree: ast.AST) -> set[str]:
     """Names bound from a database connect call in the parsed source."""
     names: set[str] = set()
@@ -116,8 +182,9 @@ def _is_db_call(call: ast.Call, db_variables: set[str]) -> bool:
 def blocking_persistence_from_source(source: str) -> tuple[tuple[str, int], ...]:
     """Return ``(signal, line)`` findings by parsing source; never execute it.
 
-    Only functions carrying an ingress decorator produce request-handler signals,
-    so a command-line script that opens a database is not mislabelled as a route.
+    Decorators and registration calls mark request handlers. A bounded wait is
+    credited only to the connect in the same scope, never to a call elsewhere in
+    the file; a retry loop needs a deadline, not a sleep.
     """
     try:
         tree = ast.parse(source)
@@ -125,30 +192,33 @@ def blocking_persistence_from_source(source: str) -> tuple[tuple[str, int], ...]
         return ()
     variables = _db_variables(tree)
     findings: set[tuple[str, int]] = set()
-    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
-    bounded_wait = any(_dotted_name(call.func).endswith(("busy_timeout", "set_busy_timeout")) for call in calls)
-    if not bounded_wait:
-        for call in calls:
-            if (
-                _dotted_name(call.func).endswith("connect")
-                and not {keyword.arg for keyword in call.keywords} & _BOUNDED_KEYWORDS
-            ):
-                findings.add(("missing_db_timeout", call.lineno))
+    registered = _registered_handlers(tree)
+    functions = tuple(node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    scopes: tuple[ast.AST, ...] = (tree, *functions)
+    bounded_by_scope = {id(scope): _bound_connects(scope) for scope in scopes}
 
-    for stmt in tree.body:
+    missing_timeouts: set[int] = set()
+    for scope in scopes:
+        bounded = bounded_by_scope[id(scope)]
+        for node in _local_nodes(scope):
+            if isinstance(node, ast.Call) and _is_connect(node) and id(node) not in bounded:
+                missing_timeouts.add(node.lineno)
+    findings.update(("missing_db_timeout", line) for line in missing_timeouts)
+
+    for node in _local_nodes(tree):
         if (
-            isinstance(stmt, (ast.Assign, ast.AnnAssign))
-            and isinstance(stmt.value, ast.Call)
-            and _matches_db_prefix(_dotted_name(stmt.value.func))
-            and _dotted_name(stmt.value.func).endswith("connect")
+            isinstance(node, (ast.Assign, ast.AnnAssign))
+            and isinstance(node.value, ast.Call)
+            and _is_connect(node.value)
         ):
-            findings.add(("long_lived_connection", stmt.value.lineno))
+            findings.add(("long_lived_connection", node.value.lineno))
 
-    for scope in ast.walk(tree):
-        if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        handler = any(is_ingress_decorator(_dotted_name(decorator)) for decorator in scope.decorator_list)
-        scope_calls = [node for node in ast.walk(scope) if isinstance(node, ast.Call)]
+    for scope in functions:
+        handler = (
+            any(is_ingress_decorator(_dotted_name(decorator)) for decorator in scope.decorator_list)
+            or scope.name in registered
+        )
+        scope_calls = [node for node in _local_nodes(scope) if isinstance(node, ast.Call)]
         db_calls = [call for call in scope_calls if _is_db_call(call, variables)]
 
         if handler and db_calls:
@@ -159,18 +229,18 @@ def blocking_persistence_from_source(source: str) -> tuple[tuple[str, int], ...]
             )
             findings.add((signal, db_calls[0].lineno))
 
-        for loop in ast.walk(scope):
+        for loop in _local_nodes(scope):
             if not isinstance(loop, (ast.For, ast.While)):
                 continue
-            loop_calls = [node for node in ast.walk(loop) if isinstance(node, ast.Call)]
+            loop_calls = [node for node in _local_nodes(loop) if isinstance(node, ast.Call)]
             if not any(_is_db_call(node, variables) for node in loop_calls):
                 continue
-            bounded_retry = any(
-                _dotted_name(call.func).split(".")[-1] in _RETRY_BOUNDS
-                or {keyword.arg for keyword in call.keywords} & _RETRY_BOUNDS
+            has_deadline = any(
+                _dotted_name(call.func).split(".")[-1] in _DEADLINE_CALLS
+                or {keyword.arg for keyword in call.keywords} & _DEADLINE_KEYWORDS
                 for call in loop_calls
             )
-            if not bounded_retry:
+            if not has_deadline:
                 findings.add(("unbounded_db_retry", loop.lineno))
 
     return tuple(sorted(findings, key=lambda item: (item[1], item[0])))

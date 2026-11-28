@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from repo_viz.classify import classify_call, is_ingress_decorator
+from repo_viz.classify import classify_call, is_ingress_decorator, is_ingress_registration
 from repo_viz.model import EdgeKind, Track
 
 
@@ -35,3 +35,11 @@ def test_decorator_recognizes_framework_entry_points() -> None:
     assert is_ingress_decorator("app.get")
     assert is_ingress_decorator("shared_task")
     assert not is_ingress_decorator("functools.wraps")
+
+
+def test_registration_recognizes_framework_route_calls() -> None:
+    assert is_ingress_registration("app.add_api_route")
+    assert is_ingress_registration("router.add_route")
+    assert is_ingress_registration("app.add_api_websocket_route")
+    assert not is_ingress_registration("app.include_router")
+    assert not is_ingress_registration("sqlite3.connect")

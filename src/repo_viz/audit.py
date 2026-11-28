@@ -35,6 +35,7 @@ ACTIONS: dict[str, str] = {
     "arch_drift": "Reduce cross-boundary interactions from this membrane.",
     "cognitive_friction": "Flatten nested control flow in this component.",
     "cochange": "Look for a shared abstraction behind these co-changes.",
+    "blocking_persistence": "Bound the persistence wait and shorten the connection's lifetime.",
 }
 
 SEVERITY = {State.VIOLATION: "high", State.PARTIAL: "medium"}

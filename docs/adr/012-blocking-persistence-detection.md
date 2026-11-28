@@ -58,3 +58,13 @@ merged into nor deferred behind the de-duplicated antipattern/DI workstream
 (work-b781404a and work-df451cd7). This section is the decision record; no
 separate incident audit artifact containing it was found. The decision keeps the
 four approved workstreams independent and prevents duplicate detection work.
+
+## Review hardening (2026-11-28)
+
+The owner approved a separate review pass on the detector workstream rather than
+amending the pushed branch. The decision is that a bounded busy budget credits
+only the connection and scope where it is declared; a retry loop is bounded only
+by a deadline, not by a delay; framework route registration is an ingress form
+alongside decorators; and degraded results are verified through the audit
+emission path instead of by constructing findings by hand. The indicator remains
+disabled and uncalibrated.

@@ -5,7 +5,9 @@
 - ``EGRESS_SIGNATURES`` — dotted prefixes that move data out of a component.
 - ``SECRET_SOURCES`` — dotted prefixes that read credentials or configuration.
 - ``INGRESS_DECORATORS`` — decorator suffixes that expose a symbol externally.
+- ``INGRESS_REGISTRATIONS`` — route-registration calls that expose a named handler.
 - ``classify_call`` — the single classification entry point used by the parser.
+- ``is_ingress_decorator`` / ``is_ingress_registration`` — the two ingress forms.
 """
 
 from __future__ import annotations
@@ -30,6 +32,13 @@ INGRESS_DECORATORS: tuple[str, ...] = (
     ".route",
     "shared_task",
     ".websocket",
+)
+
+INGRESS_REGISTRATIONS: tuple[str, ...] = (
+    "add_api_route",
+    "add_api_websocket_route",
+    "add_route",
+    "add_websocket_route",
 )
 
 
@@ -76,3 +85,8 @@ def classify_call(dotted: str) -> tuple[EdgeKind, frozenset[Track], frozenset[st
 def is_ingress_decorator(dotted: str) -> bool:
     """Return True for framework decorators that expose a symbol to callers."""
     return any(dotted == suffix.lstrip(".") or dotted.endswith(suffix) for suffix in INGRESS_DECORATORS)
+
+
+def is_ingress_registration(dotted: str) -> bool:
+    """Return True for framework calls that register a named handler as a route."""
+    return dotted.split(".")[-1] in INGRESS_REGISTRATIONS
