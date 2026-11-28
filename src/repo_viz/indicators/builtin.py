@@ -59,10 +59,21 @@ def _node_path(node: Node, context: EvaluationContext) -> str:
 
 
 def _produced(context: EvaluationContext, metric: str, node: Node) -> float | None:
-    """Read a producer-supplied value for this file, falling back to the node id."""
+    """Read a producer-supplied number for this file, falling back to the node id."""
     values = context.values.get(metric, {})
     found = values.get(_node_path(node, context))
-    return found if found is not None else values.get(node.id)
+    if found is None:
+        found = values.get(node.id)
+    return found if isinstance(found, (int, float)) else None
+
+
+def _produced_text(context: EvaluationContext, metric: str, node: Node) -> str | None:
+    """Read a producer-supplied evidence string for this file or node."""
+    values = context.values.get(metric, {})
+    found = values.get(_node_path(node, context))
+    if found is None:
+        found = values.get(node.id)
+    return str(found) if found is not None else None
 
 
 def _churn_for(node: Node, context: EvaluationContext) -> int:
@@ -256,3 +267,20 @@ def cochange(node: Node, context: EvaluationContext) -> Evaluation:
     if value >= _threshold(context, "partial", _COCHANGE_PARTIAL):
         return Evaluation(State.PARTIAL, value, "co-change observed")
     return Evaluation(State.VERIFIED, value, "little co-change")
+
+
+_BLOCKING_PERSISTENCE_INCIDENT = "2026-11-28 fleet-ops-api.service / work_items.db-journal incident"
+
+
+def blocking_persistence(node: Node, context: EvaluationContext) -> Evaluation:
+    """Structural persistence signals in service request paths; producer required."""
+    value = _produced(context, "blocking_persistence", node)
+    if value is None:
+        return Evaluation(State.NA, None, "service-source producer not configured; no signal inferred")
+    locators = _produced_text(context, "blocking_persistence_locators", node) or "no locators supplied"
+    evidence = f"{_BLOCKING_PERSISTENCE_INCIDENT}; {locators}; provisional thresholds, no calibration snapshot"
+    if value >= _threshold(context, "violation", 3):
+        return Evaluation(State.VIOLATION, value, evidence)
+    if value >= _threshold(context, "partial", 1):
+        return Evaluation(State.PARTIAL, value, evidence)
+    return Evaluation(State.VERIFIED, value, evidence)
