@@ -24,6 +24,10 @@ already landed before this assessment; this ADR records the rubric it implements
 prevents a second duplicate pass. The earlier authorized refactor WorkItem remains
 the ancestor of the accepted decomposition.
 
+The sensitivity WorkItem was later re-dispatched for a scoped audit. ADR-014 records
+the audited metric gap, the concrete-versus-port heuristics, the scoring rubric and
+the proposed opt-in detection schema; it complements rather than replaces this rule.
+
 ## Consequences
 
 - No public contract changes: graph and assessment schemas, CLI commands, generated
