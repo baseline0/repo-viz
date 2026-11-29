@@ -1,3 +1,8 @@
+<!-- agentic-id: REFACTOR_DEFERRALS_REPO_VIZ -->
+<!-- doc-class: advisory -->
+<!-- lifecycle: review -->
+<!-- authority: canonical -->
+
 # Refactor deferrals
 
 ## `wi-repoviz-repo-viz-debt` (2026-11-27)
