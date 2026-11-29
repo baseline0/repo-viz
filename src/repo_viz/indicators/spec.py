@@ -137,7 +137,7 @@ class EvaluationContext:
     trigger: str
     changed_paths: tuple[str, ...] = ()
     coverage: Mapping[str, float] = field(default_factory=dict)
-    values: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
+    values: Mapping[str, Mapping[str, float | str]] = field(default_factory=dict)
     thresholds: Mapping[str, float] = field(default_factory=dict)
 
 

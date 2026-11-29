@@ -4,10 +4,12 @@
 
 - ``satd_from_source`` — pure tokenize-based counter of debt markers in comments.
 - ``satd_counts`` — maps repo-relative file paths to marker counts.
+- ``blocking_persistence_from_source`` — bounded, scope-local detector for blocking persistence.
 """
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import re
@@ -17,7 +19,15 @@ from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 
+from repo_viz.classify import EGRESS_SIGNATURES, is_ingress_decorator, is_ingress_registration
+
 _MARKER = re.compile(r"\b(TODO|FIXME|HACK|XXX|BUG)\b")
+_DB_PREFIXES = EGRESS_SIGNATURES["db"]
+_DB_METHODS = frozenset({"execute", "executemany", "executescript", "commit", "rollback", "cursor", "close"})
+_BOUNDED_KEYWORDS = frozenset({"timeout", "busy_timeout", "connect_timeout", "deadline"})
+_DB_BOUNDS = frozenset({"busy_timeout", "set_busy_timeout"})
+_DEADLINE_CALLS = frozenset({"monotonic", "perf_counter"})
+_DEADLINE_KEYWORDS = frozenset({"deadline", "timeout", "max_attempts", "max_wait"})
 
 
 def satd_from_source(source: str) -> int:
@@ -69,17 +79,206 @@ def cochange_from_git(repo_root: Path, *, days: int = 30) -> dict[str, float]:
     return cochange_counts(commits)
 
 
+def _dotted_name(expr: ast.expr) -> str:
+    """Render a simple dotted name, including a decorator call, without evaluating it."""
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        prefix = _dotted_name(expr.value)
+        return f"{prefix}.{expr.attr}" if prefix else expr.attr
+    if isinstance(expr, ast.Call):
+        return _dotted_name(expr.func)
+    return ""
+
+
+def _matches_db_prefix(dotted: str) -> bool:
+    return any(dotted == prefix.rstrip(".") or dotted.startswith(prefix) for prefix in _DB_PREFIXES)
+
+
+def _local_nodes(scope: ast.AST) -> Iterable[ast.AST]:
+    """Yield nodes owned by ``scope``, excluding nested function and class bodies."""
+    yield scope
+    for child in ast.iter_child_nodes(scope):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        yield from _local_nodes(child)
+
+
+def _is_connect(call: ast.Call) -> bool:
+    return _dotted_name(call.func).split(".")[-1] == "connect"
+
+
+def _bound_connects(scope: ast.AST) -> set[int]:
+    """Connect-call identities in one scope that carry an explicit bounded wait."""
+    nodes = tuple(_local_nodes(scope))
+    bindings: dict[str, set[int]] = {}
+    bounded: set[int] = set()
+    for node in nodes:
+        if (
+            isinstance(node, ast.Call)
+            and _is_connect(node)
+            and {keyword.arg for keyword in node.keywords} & _BOUNDED_KEYWORDS
+        ):
+            bounded.add(id(node))
+        if (
+            isinstance(node, (ast.Assign, ast.AnnAssign))
+            and isinstance(node.value, ast.Call)
+            and _is_connect(node.value)
+        ):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    bindings.setdefault(target.id, set()).add(id(node.value))
+    for node in nodes:
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr not in _DB_BOUNDS:
+            continue
+        receiver = node.func.value
+        if isinstance(receiver, ast.Call) and _is_connect(receiver):
+            bounded.add(id(receiver))
+        elif isinstance(receiver, ast.Name):
+            bounded.update(bindings.get(receiver.id, ()))
+    return bounded
+
+
+def _registered_handlers(scope: ast.AST) -> set[str]:
+    """Function names passed to framework route-registration calls in one scope."""
+    names: set[str] = set()
+    for node in _local_nodes(scope):
+        if not isinstance(node, ast.Call) or not is_ingress_registration(_dotted_name(node.func)):
+            continue
+        for argument in node.args[1:]:
+            if isinstance(argument, ast.Name):
+                names.add(argument.id)
+                break
+        for keyword in node.keywords:
+            if keyword.arg in {"endpoint", "handler", "func"} and isinstance(keyword.value, ast.Name):
+                names.add(keyword.value.id)
+    return names
+
+
+def _db_variables(tree: ast.AST) -> set[str]:
+    """Names bound from a database connect call in the parsed source."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or not isinstance(node.value, ast.Call):
+            continue
+        if not _matches_db_prefix(_dotted_name(node.value.func)):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            if isinstance(target, ast.Name):
+                names.add(target.id)
+    return names
+
+
+def _is_db_call(call: ast.Call, db_variables: set[str]) -> bool:
+    dotted = _dotted_name(call.func)
+    parts = dotted.split(".")
+    return _matches_db_prefix(dotted) or (parts[0] in db_variables and parts[-1] in _DB_METHODS)
+
+
+def blocking_persistence_from_source(source: str) -> tuple[tuple[str, int], ...]:
+    """Return ``(signal, line)`` findings by parsing source; never execute it.
+
+    Decorators and registration calls mark request handlers. A bounded wait is
+    credited only to the connect in the same scope, never to a call elsewhere in
+    the file; a retry loop needs a deadline, not a sleep.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return ()
+    variables = _db_variables(tree)
+    findings: set[tuple[str, int]] = set()
+    registered = _registered_handlers(tree)
+    functions = tuple(node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    scopes: tuple[ast.AST, ...] = (tree, *functions)
+    bounded_by_scope = {id(scope): _bound_connects(scope) for scope in scopes}
+
+    missing_timeouts: set[int] = set()
+    for scope in scopes:
+        bounded = bounded_by_scope[id(scope)]
+        for node in _local_nodes(scope):
+            if isinstance(node, ast.Call) and _is_connect(node) and id(node) not in bounded:
+                missing_timeouts.add(node.lineno)
+    findings.update(("missing_db_timeout", line) for line in missing_timeouts)
+
+    for node in _local_nodes(tree):
+        if (
+            isinstance(node, (ast.Assign, ast.AnnAssign))
+            and isinstance(node.value, ast.Call)
+            and _is_connect(node.value)
+        ):
+            findings.add(("long_lived_connection", node.value.lineno))
+
+    for scope in functions:
+        handler = (
+            any(is_ingress_decorator(_dotted_name(decorator)) for decorator in scope.decorator_list)
+            or scope.name in registered
+        )
+        scope_calls = [node for node in _local_nodes(scope) if isinstance(node, ast.Call)]
+        db_calls = [call for call in scope_calls if _is_db_call(call, variables)]
+
+        if handler and db_calls:
+            signal = (
+                "sync_db_in_async_handler"
+                if isinstance(scope, ast.AsyncFunctionDef)
+                else "persistence_in_request_handler"
+            )
+            findings.add((signal, db_calls[0].lineno))
+
+        for loop in _local_nodes(scope):
+            if not isinstance(loop, (ast.For, ast.While)):
+                continue
+            loop_calls = [node for node in _local_nodes(loop) if isinstance(node, ast.Call)]
+            if not any(_is_db_call(node, variables) for node in loop_calls):
+                continue
+            has_deadline = any(
+                _dotted_name(call.func).split(".")[-1] in _DEADLINE_CALLS
+                or {keyword.arg for keyword in call.keywords} & _DEADLINE_KEYWORDS
+                for call in loop_calls
+            )
+            if not has_deadline:
+                findings.add(("unbounded_db_retry", loop.lineno))
+
+    return tuple(sorted(findings, key=lambda item: (item[1], item[0])))
+
+
+def blocking_persistence_values(repo_root: Path, rel_paths: Iterable[str]) -> tuple[dict[str, float], dict[str, str]]:
+    """Collect counts and operator-checkable locators for service source files."""
+    counts: dict[str, float] = {}
+    locators: dict[str, str] = {}
+    for rel_path in rel_paths:
+        source = (repo_root / rel_path).read_text(encoding="utf-8", errors="ignore")
+        findings = blocking_persistence_from_source(source)
+        if findings:
+            counts[rel_path] = float(len(findings))
+            locators[rel_path] = "; ".join(f"{rel_path}:{line} {signal}" for signal, line in findings)
+    return counts, locators
+
+
 def collect_values(
     repo_root: Path,
     rel_paths: Iterable[str],
     *,
     days: int = 30,
-) -> dict[str, dict[str, float]]:
+) -> dict[str, dict[str, float | str]]:
     """Build every producer's value map for one checkout."""
-    return {
-        "satd": satd_counts(repo_root, rel_paths),
-        "cochange": cochange_from_git(repo_root, days=days),
+    paths = tuple(rel_paths)
+    counts, locators = blocking_persistence_values(repo_root, paths)
+    satd_values: dict[str, float | str] = dict(satd_counts(repo_root, paths))
+    cochange_values: dict[str, float | str] = dict(cochange_from_git(repo_root, days=days))
+    persistence_counts: dict[str, float | str] = dict(counts)
+    persistence_locators: dict[str, float | str] = dict(locators)
+    result: dict[str, dict[str, float | str]] = {
+        "satd": satd_values,
+        "cochange": cochange_values,
+        "blocking_persistence": persistence_counts,
+        "blocking_persistence_locators": persistence_locators,
     }
+    return result
 
 
 def satd_counts(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, float]:
