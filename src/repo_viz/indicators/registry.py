@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
+from repo_viz.collection import TargetThresholds
 from repo_viz.indicators.spec import (
     Evaluation,
     EvaluationContext,
@@ -80,13 +81,28 @@ def _evaluate_one(evaluator: Evaluator, node: Node, context: EvaluationContext, 
             signal.setitimer(signal.ITIMER_REAL, *previous_timer)
 
 
-def evaluate(config: IndicatorConfig, context: EvaluationContext) -> tuple[IndicatorResult, ...]:
-    """Return one result per enabled indicator per node for this trigger."""
+def evaluate(
+    config: IndicatorConfig,
+    context: EvaluationContext,
+    *,
+    target_thresholds: TargetThresholds | None = None,
+    target: str = "",
+) -> tuple[IndicatorResult, ...]:
+    """Return one result per enabled indicator per node for this trigger.
+
+    A target-specific override merges over the indicator's configured thresholds;
+    with no override the existing behaviour is unchanged.
+    """
     now = datetime.now(UTC).isoformat()
     results: list[IndicatorResult] = []
     for indicator in config.enabled_for(context.trigger):
         evaluator = resolve(indicator.compute)
-        scoped = replace(context, thresholds=indicator.thresholds) if indicator.thresholds else context
+        thresholds = (
+            target_thresholds.merged(indicator.id, indicator.thresholds, target)
+            if target_thresholds and target
+            else dict(indicator.thresholds)
+        )
+        scoped = replace(context, thresholds=thresholds) if thresholds else context
         for node in context.graph.nodes:
             try:
                 evaluation = _evaluate_one(evaluator, node, scoped, indicator.timeout_seconds)

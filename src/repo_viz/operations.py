@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from repo_viz.collection import CollectionJob, load_target_thresholds
 from repo_viz.discovery import list_python_files
 from repo_viz.indicators.producers import collect_values, coverage_from_json
 from repo_viz.indicators.registry import evaluate, write_results
@@ -25,24 +26,39 @@ def collect_metrics(
     trigger: str = "render",
     days: int = 30,
     coverage_path: str = "",
+    target: str = "",
 ) -> dict[str, Any]:
     """Run the full static collection pipeline and return artifact locations."""
-    if trigger not in {"render", "change"}:
-        raise ValueError("trigger must be render or change")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    graph_path = out_dir / "graph.json"
-    results_path = out_dir / "indicators.json"
-    snapshot = build_snapshot(repo, days=days)
+    job = CollectionJob(
+        target=target or repo.name,
+        out_dir=str(out_dir),
+        trigger=trigger,
+        days=days,
+        coverage=coverage_path,
+        config=str(config),
+    )
+    job_out_dir = Path(job.out_dir)
+    job_config = Path(job.config)
+    job_out_dir.mkdir(parents=True, exist_ok=True)
+    graph_path = job_out_dir / "graph.json"
+    results_path = job_out_dir / "indicators.json"
+    snapshot = build_snapshot(repo, days=job.days)
     write_snapshot(snapshot, graph_path)
-    values = collect_values(repo, list_python_files(repo), days=days)
-    coverage = coverage_from_json(Path(coverage_path)) if coverage_path else {}
-    context = EvaluationContext(graph=snapshot, trigger=trigger, values=values, coverage=coverage)
-    results = evaluate(load_config(config), context)
+    values = collect_values(repo, list_python_files(repo), days=job.days)
+    coverage = coverage_from_json(Path(job.coverage)) if job.coverage else {}
+    context = EvaluationContext(graph=snapshot, trigger=job.trigger, values=values, coverage=coverage)
+    results = evaluate(
+        load_config(job_config),
+        context,
+        target_thresholds=load_target_thresholds(job_config),
+        target=job.target,
+    )
     write_results(results, results_path)
     return {
         "schema": snapshot.schema,
         "graph": str(graph_path),
         "indicators": str(results_path),
         "results": len(results),
-        "trigger": trigger,
+        "trigger": job.trigger,
+        "target": job.target,
     }
