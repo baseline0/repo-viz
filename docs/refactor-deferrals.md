@@ -47,3 +47,10 @@ Deferred or rejected under the Chesterton-fence rationale:
 - Size and coupling thresholds: context-specific priors stay as they are (ADR-006).
 - The module-level service application and the MCP tool registry: intentional
   decisions from ADR-009, ADR-010 and ADR-011.
+
+## Work-b781404a evidence inventory (2026-11-28)
+
+The file-by-file evidence inventory with line citations, the three selected bounded
+items and the explicit deferral of `work-df451cd7` are recorded in
+`docs/assessment-inventory.md`. This entry is additive; every disposition above
+remains the historical record.
