@@ -25,14 +25,14 @@ from repo_viz.constants import REPO_ROOT
 from repo_viz.discovery import list_python_files
 from repo_viz.indicators.producers import collect_values, coverage_from_json
 from repo_viz.indicators.registry import evaluate, validate_config, validate_results, write_results
-from repo_viz.indicators.spec import EvaluationContext, load_config
+from repo_viz.indicators.spec import load_config
 from repo_viz.model import GraphSnapshot
-from repo_viz.operations import collect_metrics
+from repo_viz.operations import collect_metrics, context_from_snapshot
 from repo_viz.output import JsonOption, command_output
 from repo_viz.review_digests import REVIEW_DIGEST_SCHEMA, build_review_digest_bundle
 from repo_viz.snapshot import build_snapshot, snapshot_counts, write_snapshot
 from repo_viz.web import serve as serve_viewer
-from repo_viz.workitem import build_work_item_payload, write_work_item
+from repo_viz.workitem import work_item_request_from_artifacts, write_work_item
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
 DATA_DIR = Path(os.environ.get("FLEET_DATA_DIR", str(REPO_ROOT / ".fleet")))
@@ -95,8 +95,8 @@ def evaluate_indicators(
     with command_output(json_output) as out_stream:
         graph = GraphSnapshot.from_dict(json.loads(snapshot_path.read_text(encoding="utf-8")))
         values = collect_values(repo.resolve(), list_python_files(repo.resolve())) if repo else {}
-        context = EvaluationContext(
-            graph=graph,
+        context = context_from_snapshot(
+            graph,
             trigger=trigger,
             changed_paths=tuple(item for item in changed.split(",") if item),
             values=values,
@@ -265,12 +265,7 @@ def prepare_work_item(
     with command_output(json_output) as out_stream:
         graph_path = _artifact_path(snapshot, "graph.json")
         results_path = _artifact_path(results, "indicators.json")
-        report = audit_from_artifacts(graph_path, results_path, node)
-        payload = build_work_item_payload(
-            report,
-            snapshot=str(graph_path),
-            results=str(results_path),
-        )
+        payload = work_item_request_from_artifacts(graph_path, results_path, node)
         paths = write_work_item(payload, _artifact_path(out_dir, "work-item")) if out_dir else {}
         payload["artifacts"] = paths
         out_stream.echo(f"prepared {payload['id']} ({payload['status']})")

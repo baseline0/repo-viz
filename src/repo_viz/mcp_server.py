@@ -25,7 +25,7 @@ from repo_viz.indicators.registry import validate_config
 from repo_viz.indicators.spec import load_config
 from repo_viz.operations import collect_metrics
 from repo_viz.snapshot import build_snapshot, snapshot_counts, write_snapshot
-from repo_viz.workitem import build_work_item_payload, write_work_item
+from repo_viz.workitem import work_item_request_from_artifacts, write_work_item
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 WRITES_FILES = ToolAnnotations(
@@ -166,12 +166,7 @@ def build_server(*, allow_write: bool = False) -> MCPServer:
             """Write a work-item request artifact for one audited component."""
             graph_path = _artifact_path(snapshot, DATA_DIR / "graph.json")
             results_path = _artifact_path(results, DATA_DIR / "indicators.json")
-            report = audit_from_artifacts(graph_path, results_path, node_id)
-            payload = build_work_item_payload(
-                report,
-                snapshot=str(graph_path),
-                results=str(results_path),
-            )
+            payload = work_item_request_from_artifacts(graph_path, results_path, node_id)
             payload["artifacts"] = write_work_item(payload, _artifact_path(out_dir, DATA_DIR / "work-item"))
             return payload
 

@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
+
 from repo_viz.audit import audit_component
+from repo_viz.indicators.registry import write_results
 from repo_viz.indicators.spec import IndicatorResult, State
 from repo_viz.model import GraphSnapshot, Metrics, Node, NodeKind
-from repo_viz.workitem import build_work_item_payload
+from repo_viz.operations import context_from_snapshot
+from repo_viz.snapshot import write_snapshot
+from repo_viz.workitem import build_work_item_payload, work_item_request_from_artifacts
 
 
 def _graph() -> GraphSnapshot:
@@ -55,3 +62,38 @@ def test_work_item_payload_is_unauthorized_and_bounded() -> None:
     assert payload["gate"] is None
     assert payload["gate_hash"] is None
     assert "graph.json" in payload["evidence"]["snapshot"]
+
+
+def test_shared_work_item_request_matches_the_direct_assembly(tmp_path: Path) -> None:
+    graph_path = tmp_path / "graph.json"
+    results_path = tmp_path / "indicators.json"
+    graph = _graph()
+    results = _results()
+    write_snapshot(graph, graph_path)
+    write_results(results, results_path)
+    direct = build_work_item_payload(
+        audit_component(graph, results, "pkg/a.py"),
+        snapshot=str(graph_path),
+        results=str(results_path),
+    )
+    shared = work_item_request_from_artifacts(graph_path, results_path, "pkg/a.py")
+    assert shared["status"] == "idea"
+    assert shared["gate"] is None
+    assert shared["findings"] == direct["findings"]
+    assert shared["evidence"] == direct["evidence"]
+
+
+def test_shared_context_preserves_trigger_changes_and_producer_values() -> None:
+    context = context_from_snapshot(
+        _graph(),
+        trigger="change",
+        changed_paths=("pkg/a.py",),
+        values={"satd": {"pkg/a.py": 2}},
+        coverage={"pkg/a.py": 0.5},
+    )
+    assert context.trigger == "change"
+    assert context.changed_paths == ("pkg/a.py",)
+    assert context.values == {"satd": {"pkg/a.py": 2}}
+    assert context.coverage == {"pkg/a.py": 0.5}
+    with pytest.raises(ValueError, match="trigger"):
+        context_from_snapshot(_graph(), trigger="nightly")

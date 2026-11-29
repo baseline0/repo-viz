@@ -16,3 +16,29 @@ Deferred candidate:
   already the shared abstraction a wrapper would imitate; splitting it would add
   indirection without changing behavior, coupling or boundaries. Revisit only
   when threshold sources become per-indicator state rather than one context map.
+
+## De-duplicated assessment (2026-11-28)
+
+Owner decision: work-b781404a absorbs work-df451cd7. Dependency-injection
+sensitivity already landed before this assessment, so no duplicate detector was
+added. The earlier authorized WorkItem remains the ancestor of the accepted
+decomposition. ADR-013 records the rubric and the de-duplication decision.
+
+Accepted bounded items, each covered by hermetic tests:
+
+- Function-level direct-instantiation sensitivity, reusing the existing class probe
+  and the existing tag-to-state path.
+- An injectable source factory and module resolver for the endpoint source, with the
+  current behavior as defaults.
+- One shared evaluation-context helper and one shared work-item-request helper for
+  the CLI and MCP entry points. Command names, envelopes and artifact shapes are
+  unchanged.
+
+Deferred or rejected under the Chesterton-fence rationale:
+
+- The threshold lookup: reaffirm the 2026-11-27 deferral above.
+- The digest bundle: its outgoing calls are deliberate pure helpers; extracting one
+  more cannot clear the coupling-hub threshold and would obscure digest rules.
+- Size and coupling thresholds: context-specific priors stay as they are (ADR-006).
+- The module-level service application and the MCP tool registry: intentional
+  decisions from ADR-009, ADR-010 and ADR-011.

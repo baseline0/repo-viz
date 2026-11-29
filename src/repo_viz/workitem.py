@@ -16,7 +16,7 @@ from typing import Any
 
 import yaml
 
-from repo_viz.audit import AuditReport
+from repo_viz.audit import AuditReport, audit_from_artifacts
 
 STATUS = "idea"  # the owner authorizes; this repo never marks an item authorized
 REPO = "repo-viz"
@@ -86,6 +86,16 @@ def build_work_item_payload(
         "gate_note": "Owner supplies the pinned gate command and hash before authorizing this item.",
         "schema": "repo-viz/work-item-request@1",
     }
+
+
+def work_item_request_from_artifacts(
+    snapshot_path: Path,
+    results_path: Path,
+    node_id: str,
+) -> dict[str, Any]:
+    """Assemble one request from derived artifacts, shared by CLI and MCP."""
+    report = audit_from_artifacts(snapshot_path, results_path, node_id)
+    return build_work_item_payload(report, snapshot=str(snapshot_path), results=str(results_path))
 
 
 def write_work_item(payload: dict[str, Any], out_dir: Path) -> dict[str, str]:
