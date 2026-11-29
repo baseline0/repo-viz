@@ -93,7 +93,8 @@ def test_contract_module_is_pure_and_has_specification_map() -> None:
 
 
 def test_verification_lives_in_integration_tier() -> None:
-    assert Path(__file__).resolve().relative_to(REPO_ROOT).parts[0] == "integration"
+    # A test that reads files must stay under tests/integration/, not tests/unit/.
+    assert Path(__file__).resolve().relative_to(REPO_ROOT).parts[:2] == ("tests", "integration")
 
 
 def _repository_documents(root: Path) -> dict[str, str]:
