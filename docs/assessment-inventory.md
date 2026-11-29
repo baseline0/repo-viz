@@ -81,6 +81,44 @@ Reconciling that wording with the current parallel-worktree plan is an owner dec
   `just ci` exit 0 (136 passed).
 - Final gate results after this inventory was added are recorded in the commit receipt.
 
+## Work-d118eb39 re-assessment (2026-11-28, HEAD 284c746)
+
+Source assessment: `/home/mark/.fleet/scratch/repo-viz-walk-20261127/assessments/repo-viz.json`
+at source commit `a650034a4116c8f401032a3e05712cd0741a457e`. WorkItem
+`work-d118eb39-3252-4e65-a974-91d6edf51c00` asked for a bounded re-check of the four
+top candidates before any refactor.
+
+| Candidate | Source-commit shape (a650034a) | Current shape (284c746) | Current disposition | Evidence |
+|---|---:|---:|---|---|
+| `src/repo_viz/autogen/fastapi_autogen.py::generate_fastapi_from_typer` | 231-579, 349 LOC, god_component, squeeze 74.8 | 539-578, 40 LOC, thin orchestrator | evaluator noise / already decomposed; no refactor | Current function delegates to `_collect_commands` (`src/repo_viz/autogen/fastapi_autogen.py:310`), `_consolidate_imports` (`:287`), `_render_prologue` (`:389`), `_render_request_model` (`:460`), `_render_route_handler` (`:504`); decomposition landed in `ee1d94a` and is recorded in `docs/refactor-deferrals.md:9`. |
+| `src/repo_viz/parsers/python_ast.py::_Collector` | 56-273, 218 LOC, god_component, squeeze 63.6 | 221-376, 156 LOC class, 11 methods, max method 28 LOC | evaluator noise / already decomposed; no refactor | Module-level tag/probe helpers now own class/function tagging (`src/repo_viz/parsers/python_ast.py:64-204`); `_Collector` methods are bounded (`__init__` 16 LOC, `_add_symbol` 27 LOC, `visit_ClassDef` 28 LOC, `visit_Call` 25 LOC; `src/repo_viz/parsers/python_ast.py:221-376`). Decomposition landed in `ee1d94a`; existing parser tests pass (`tests/unit/test_python_ast.py:1`). |
+| `src/repo_viz/model.py::GraphSnapshot::from_dict` | 206-261, 56 LOC, coupling_hub, squeeze 26.0 | 259-269, 11 LOC | evaluator noise / already decomposed; no refactor | `from_dict` delegates to `_status_from_dict` (`src/repo_viz/model.py:199`), `_node_from_dict` (`:212`), `_edge_from_dict` (`:227`), `_port_from_dict` (`:239`); round-trip/validation coverage in `tests/unit/test_model.py:44-70` and `tests/unit/test_indicator_registry.py:67-68`. Decomposition landed in `ee1d94a`. |
+| `src/repo_viz/indicators/builtin.py::_threshold` | 41-43, 3 LOC, coupling_hub, fan_in 18, squeeze 24.0 | 43-45, 3 LOC, unchanged | explicit Chesterton-fence deferral; no refactor | The function remains a deliberate shared three-line lookup used by many evaluators (`src/repo_viz/indicators/builtin.py:43-45`); wrapping it would add indirection without reducing coupling or changing behavior. Existing deferral reaffirmed from `docs/refactor-deferrals.md:17-23`. |
+
+### Conclusion
+
+No refactor performed. All four assessment candidates are either already decomposed on
+the current tree (the assessment was against `a650034a`, before `ee1d94a`) or are an
+intentional shared abstraction already covered by an explicit Chesterton-fence deferral.
+The public CLI/MCP surface and output schemas were not changed. Allowed paths were not
+modified except this inventory record.
+
+### Chesterton-fence deferrals (all candidates not refactored)
+
+- `generate_fastapi_from_typer`: defer further decomposition; current 40-LOC orchestrator
+  at `src/repo_viz/autogen/fastapi_autogen.py:539-578` is bounded and behavior is covered
+  by autogen/generation tests. Revisit only with a concrete new responsibility or a
+  measured regression.
+- `_Collector`: defer further decomposition; class is 156 LOC across 11 focused methods
+  at `src/repo_viz/parsers/python_ast.py:221-376`, with tag/probe logic already extracted
+  to module helpers. Revisit only if a new visitor responsibility creates a measured hotspot.
+- `GraphSnapshot.from_dict`: defer further decomposition; 11-LOC delegator at
+  `src/repo_viz/model.py:259-269` with dedicated reconstruction helpers. Revisit only if
+  schema versioning adds real branching complexity.
+- `_threshold`: defer indefinitely unless threshold sources become per-indicator state;
+  current shared lookup at `src/repo_viz/indicators/builtin.py:43-45` is the smallest
+  correct abstraction for 18 evaluator call sites.
+
 ## Owner decisions requested
 
 - Confirm the `work-df451cd7` deferral wording above supersedes the earlier "absorbs"
