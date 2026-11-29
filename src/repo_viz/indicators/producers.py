@@ -272,11 +272,15 @@ def collect_values(
     cochange_values: dict[str, float | str] = dict(cochange_from_git(repo_root, days=days))
     persistence_counts: dict[str, float | str] = dict(counts)
     persistence_locators: dict[str, float | str] = dict(locators)
+    test_smell_count_values: dict[str, float | str] = dict(count_test_smells(repo_root, paths))
+    test_smell_locator_values: dict[str, float | str] = dict(locate_test_smells(repo_root, paths))
     result: dict[str, dict[str, float | str]] = {
         "satd": satd_values,
         "cochange": cochange_values,
         "blocking_persistence": persistence_counts,
         "blocking_persistence_locators": persistence_locators,
+        "test_smells": test_smell_count_values,
+        "test_smell_locators": test_smell_locator_values,
     }
     return result
 
@@ -290,3 +294,175 @@ def satd_counts(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, float]:
         if count:
             result[rel_path] = float(count)
     return result
+
+
+_TEST_SMELL_RULES = ("TS001", "TS002", "TS003", "TS004", "TS005")
+_NETWORK_CALLS = frozenset(
+    {
+        "httpx.get",
+        "httpx.post",
+        "httpx.put",
+        "httpx.patch",
+        "httpx.delete",
+        "httpx.request",
+        "httpx.head",
+        "httpx.options",
+        "requests.get",
+        "requests.post",
+        "requests.put",
+        "requests.patch",
+        "requests.delete",
+        "requests.request",
+        "requests.head",
+        "requests.options",
+        "urllib.request.urlopen",
+        "urllib.request.urlretrieve",
+        "socket.create_connection",
+        "socket.socket",
+    }
+)
+_NETWORK_CTORS = frozenset({"httpx.Client", "httpx.AsyncClient", "requests.Session", "aiohttp.ClientSession"})
+_SUBPROCESS_CALLS = frozenset(
+    {
+        "subprocess.run",
+        "subprocess.Popen",
+        "subprocess.check_output",
+        "subprocess.check_call",
+        "subprocess.call",
+        "os.system",
+    }
+)
+
+
+def _is_test_file(rel_path: str) -> bool:
+    parts = Path(rel_path).parts
+    if not parts or parts[0] != "tests":
+        return False
+    name = parts[-1]
+    if not (name.startswith("test_") and name.endswith(".py")):
+        return False
+    return not (len(parts) >= 2 and parts[1] in {"integration", "e2e", "fixtures"})
+
+
+def _pytest_raises_broad(call: ast.Call) -> bool:
+    dotted = _dotted_name(call.func)
+    if dotted not in {"pytest.raises", "raises"}:
+        return False
+    if not call.args:
+        return False
+    exc = _dotted_name(call.args[0])
+    return exc in {"Exception", "BaseException"}
+
+
+def scan_test_smells(source: str, rel_path: str = "<test>") -> tuple[dict[str, str | int], ...]:
+    """Return deterministic high-confidence test-smell findings for one test file.
+
+    V1 rules (TS001-TS005) are static-only and scoped to unit-style test files by
+    the caller. Findings are dicts with rule_id/path/line/symbol/detail for audit.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return ()
+
+    findings: list[dict[str, str | int]] = []
+    imported_sleep = False
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "time"
+            and any(alias.name == "sleep" for alias in node.names)
+        ):
+            imported_sleep = True
+
+    seen_test_names: dict[tuple[str, ...], dict[str, int]] = {}
+
+    class Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.scope: list[str] = ["<module>"]
+            self.symbol_stack: list[str] = ["<module>"]
+
+        @property
+        def symbol(self) -> str:
+            return self.symbol_stack[-1]
+
+        def _add(self, rule_id: str, line: int, detail: str) -> None:
+            findings.append(
+                {
+                    "rule_id": rule_id,
+                    "path": rel_path,
+                    "line": line,
+                    "symbol": self.symbol,
+                    "detail": detail,
+                }
+            )
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            self.scope.append(node.name)
+            self.generic_visit(node)
+            self.scope.pop()
+
+        def _handle_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            if node.name.startswith("test_"):
+                key = tuple(self.scope)
+                seen = seen_test_names.setdefault(key, {})
+                if node.name in seen:
+                    self._add(
+                        "TS005",
+                        node.lineno,
+                        f"Duplicate test name {node.name!r} in scope {'.'.join(key)} (first at line {seen[node.name]})",
+                    )
+                else:
+                    seen[node.name] = node.lineno
+            self.symbol_stack.append(node.name)
+            self.generic_visit(node)
+            self.symbol_stack.pop()
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self._handle_func(node)
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self._handle_func(node)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            dotted = _dotted_name(node.func)
+            if dotted == "time.sleep" or (imported_sleep and dotted == "sleep"):
+                self._add("TS001", node.lineno, "Direct time.sleep() in unit test")
+            if dotted in _NETWORK_CALLS or dotted in _NETWORK_CTORS:
+                self._add("TS002", node.lineno, f"Direct network API call via {dotted} in unit test")
+            if dotted in _SUBPROCESS_CALLS:
+                self._add("TS003", node.lineno, f"Direct subprocess/shell invocation via {dotted} in unit test")
+            if _pytest_raises_broad(node):
+                exc = _dotted_name(node.args[0]) if node.args else "Exception"
+                self._add("TS004", node.lineno, f"Broad pytest.raises({exc}) assertion")
+            self.generic_visit(node)
+
+    Visitor().visit(tree)
+    findings.sort(key=lambda item: (int(item["line"]), str(item["rule_id"]), str(item["symbol"])))
+    return tuple(findings)
+
+
+def count_test_smells(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, float]:
+    """Count high-confidence test smells per unit-style test file."""
+    counts: dict[str, float] = {}
+    for rel_path in rel_paths:
+        if not _is_test_file(rel_path):
+            continue
+        source = (repo_root / rel_path).read_text(encoding="utf-8", errors="ignore")
+        findings = scan_test_smells(source, rel_path)
+        if findings:
+            counts[rel_path] = float(len(findings))
+    return counts
+
+
+def locate_test_smells(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, str]:
+    """Return operator-checkable locators for test-smell findings."""
+    locators: dict[str, str] = {}
+    for rel_path in rel_paths:
+        if not _is_test_file(rel_path):
+            continue
+        source = (repo_root / rel_path).read_text(encoding="utf-8", errors="ignore")
+        findings = scan_test_smells(source, rel_path)
+        if findings:
+            locators[rel_path] = "; ".join(f"{item['path']}:{item['line']} {item['rule_id']}" for item in findings)
+    return locators

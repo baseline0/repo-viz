@@ -36,6 +36,7 @@ ACTIONS: dict[str, str] = {
     "cognitive_friction": "Flatten nested control flow in this component.",
     "cochange": "Look for a shared abstraction behind these co-changes.",
     "blocking_persistence": "Bound the persistence wait and shorten the connection's lifetime.",
+    "test_smells": "Remove unit-test smells (sleep, direct network/subprocess, broad raises, duplicate tests).",
 }
 
 SEVERITY = {State.VIOLATION: "high", State.PARTIAL: "medium"}

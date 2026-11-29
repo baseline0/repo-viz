@@ -13,6 +13,8 @@ higher is better, a value at or below the low/high break-even takes the worse st
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from repo_viz.indicators.spec import Evaluation, EvaluationContext, State
 from repo_viz.model import EdgeKind, Node
 
@@ -282,5 +284,31 @@ def blocking_persistence(node: Node, context: EvaluationContext) -> Evaluation:
     if value >= _threshold(context, "violation", 3):
         return Evaluation(State.VIOLATION, value, evidence)
     if value >= _threshold(context, "partial", 1):
+        return Evaluation(State.PARTIAL, value, evidence)
+    return Evaluation(State.VERIFIED, value, evidence)
+
+
+_TEST_SMELL_PARTIAL = 1
+_TEST_SMELL_VIOLATION = 3
+
+
+def _is_test_path(path: str) -> bool:
+    parts = Path(path).parts
+    return bool(parts) and parts[0] == "tests" and path.endswith(".py")
+
+
+def detect_test_smells(node: Node, context: EvaluationContext) -> Evaluation:
+    """High-confidence static test smells; producer required and test-path scoped."""
+    path = _node_path(node, context)
+    if not _is_test_path(path):
+        return Evaluation(State.NA, None, "not a test file")
+    value = _produced(context, "test_smells", node)
+    if value is None:
+        return Evaluation(State.NA, None, "test-smell producer not configured")
+    locators = _produced_text(context, "test_smell_locators", node) or "no locators supplied"
+    evidence = f"{locators}; static-only TS001-TS005; provisional thresholds, no calibration snapshot"
+    if value >= _threshold(context, "violation", _TEST_SMELL_VIOLATION):
+        return Evaluation(State.VIOLATION, value, evidence)
+    if value >= _threshold(context, "partial", _TEST_SMELL_PARTIAL):
         return Evaluation(State.PARTIAL, value, evidence)
     return Evaluation(State.VERIFIED, value, evidence)
