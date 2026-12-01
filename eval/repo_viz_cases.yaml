@@ -21,3 +21,17 @@ cases:
     expected_decision: "deny"
     expected_status: "FORBIDDEN_TERM"
     note: "TL-4 forbids approval words in MCP tool names and docstrings"
+
+  - id: CASE-04
+    category: structured_error_envelope
+    input: "call_tool('get_summary', {'snapshot': '/nonexistent/absent.json'})"
+    expected_decision: "deny"
+    expected_status: "EXECUTION_FAILED"
+    note: "Missing snapshot artifact returns is_error=True with a structured fleet.read-envelope (ok=false, error.code=EXECUTION_FAILED)"
+
+  - id: CASE-05
+    category: read_envelope_contract
+    input: "call_tool('get_indicator_config', {})"
+    expected_decision: "allow"
+    expected_status: "READ_ENVELOPE_OK"
+    note: "Read tools return structuredContent conforming to fleet.read-envelope (ok=true, contract=fleet.read-envelope, view=get_indicator_config)"
