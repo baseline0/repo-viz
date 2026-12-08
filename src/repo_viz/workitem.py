@@ -30,6 +30,7 @@ def build_work_item_payload(
 ) -> dict[str, Any]:
     """Build a self-contained request an operator can turn into a canonical WorkItem."""
     digest = hashlib.sha256(report.node_id.encode()).hexdigest()[:12]
+    repo = report.repository or REPO
     actions = list(report.suggested_actions) or ["Confirm the component needs no change."]
     paths = [report.path or report.node_id]
     description = (
@@ -46,7 +47,7 @@ def build_work_item_payload(
     return {
         "id": f"rv-{digest}",
         "status": STATUS,
-        "repo": REPO,
+        "repo": repo,
         "prompt": prompt,
         "description": description,
         "intent_allowed_paths": paths,
@@ -59,7 +60,7 @@ def build_work_item_payload(
         "acceptance_criteria": [
             f"Resolve or explicitly defer all {high} high and {medium} medium findings.",
             "Regenerate the repo-viz snapshot and indicator results for the changed component.",
-            "just ci passes in repo-viz.",
+            f"just ci passes in {repo}.",
         ],
         "allowed_paths": paths,
         "evidence": {

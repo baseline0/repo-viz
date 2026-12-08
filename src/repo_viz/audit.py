@@ -65,6 +65,7 @@ class AuditReport:
     metrics: dict[str, Any]
     findings: tuple[AuditFinding, ...] = field(default_factory=tuple)
     suggested_actions: tuple[str, ...] = field(default_factory=tuple)
+    repository: str = ""
     created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     schema: str = AUDIT_SCHEMA
 
@@ -105,6 +106,7 @@ def audit_component(
         node_label=node.label,
         path=node.path,
         source_commit=snapshot.source_commit,
+        repository=snapshot.source_repo,
         metrics=asdict(node.metrics),
         findings=findings,
         suggested_actions=actions,

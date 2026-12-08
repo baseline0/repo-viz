@@ -25,7 +25,7 @@ def _graph() -> GraphSnapshot:
         path="pkg/a.py",
         metrics=Metrics(complexity=16, coverage=0.4, churn_30d=4),
     )
-    return GraphSnapshot("r", "sha", "now", (file_node,), (), ())
+    return GraphSnapshot("sample-repo", "sha", "now", (file_node,), (), ())
 
 
 def _results() -> tuple[IndicatorResult, ...]:
@@ -49,7 +49,8 @@ def test_work_item_payload_is_unauthorized_and_bounded() -> None:
     report = audit_component(_graph(), _results(), "pkg/a.py")
     payload = build_work_item_payload(report, snapshot="graph.json", results="indicators.json")
     assert payload["status"] == "idea"
-    assert payload["repo"] == "repo-viz"
+    assert payload["repo"] == "sample-repo"
+    assert payload["acceptance_criteria"][-1] == "just ci passes in sample-repo."
     assert payload["id"].startswith("rv-")
     assert payload["allowed_paths"] == ["pkg/a.py"]
     assert payload["intent_allowed_paths"] == ["pkg/a.py"]
