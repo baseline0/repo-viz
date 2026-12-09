@@ -337,5 +337,37 @@ def assess_fleet(
     return payload
 
 
+@app.command()
+def calibrate(
+    snapshot: str = typer.Option("", "--snapshot", help="Graph snapshot JSON (defaults to data dir graph.json)"),
+    results: str = typer.Option("", "--results", help="Indicator results JSON (defaults to data dir indicators.json)"),
+    out: Path = typer.Option("calibration.json", "--out", help="Calibration report output path"),
+    sample_size: int = typer.Option(
+        100, "--sample-size", min=0, help="Number of degraded nodes to sample for labeling"
+    ),
+    seed: int = typer.Option(0, "--seed", help="Deterministic sampling seed"),
+    json_output: bool = JsonOption,
+) -> dict[str, Any]:
+    """Build a threshold-calibration report: degraded-node drivers plus a stratified labeling sample."""
+    from repo_viz.calibrate import calibration_from_artifacts, write_calibration_report
+
+    with command_output(json_output) as out_stream:
+        payload = calibration_from_artifacts(
+            _artifact_path(snapshot, "graph.json"),
+            _artifact_path(results, "indicators.json"),
+            sample_size=sample_size,
+            seed=seed,
+        )
+        write_calibration_report(payload, Path(out))
+        drivers = payload["drivers"]
+        top = max(drivers.items(), key=lambda item: item[1]["nodes"], default=("none", {"nodes": 0}))
+        out_stream.echo(
+            f"calibration: {payload['degraded_nodes']}/{payload['total_nodes']} degraded nodes, "
+            f"top driver {top[0]} ({top[1]['nodes']} nodes), sample {len(payload['sample'])} -> {out}"
+        )
+        out_stream.data = payload
+    return payload
+
+
 if __name__ == "__main__":
     app()
