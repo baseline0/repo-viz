@@ -116,6 +116,8 @@ def is_untyped(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
         args.append(function.args.vararg)
     if function.args.kwarg is not None:
         args.append(function.args.kwarg)
+    # `self` and `cls` are conventionally unannotated; skip them.
+    args = [a for a in args if a.arg not in {"self", "cls"}]
     return any(argument.annotation is None for argument in args) or function.returns is None
 
 
