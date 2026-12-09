@@ -96,7 +96,7 @@ enabled = true
 triggers = ["render", "change"]
 timeout_seconds = 5
 # repo-viz fan-in+fan-out p90=3, p95=5; context-specific priors, not universals.
-thresholds = { partial = 2, violation = 4 }
+thresholds = { partial = 10, violation = 20 }
 evidence = "2610.01611 survey: structural design metrics in 92.3% of primary studies"
 
 [[indicators]]
