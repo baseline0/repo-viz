@@ -12,4 +12,5 @@ jobs:
           python-version: "3.13"
       - run: uv sync --dev
       - run: just check
-      - run: just test
+      - name: Run unit tests (1-minute gate)
+        run: timeout 60s uv run pytest tests/unit -q -n 4
