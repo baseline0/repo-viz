@@ -13,8 +13,7 @@ higher is better, a value at or below the low/high break-even takes the worse st
 
 from __future__ import annotations
 
-from pathlib import Path
-
+from repo_viz.indicators.producers import _is_test_file as _is_test_path
 from repo_viz.indicators.spec import Evaluation, EvaluationContext, State
 from repo_viz.model import EdgeKind, Node
 
@@ -290,11 +289,6 @@ def blocking_persistence(node: Node, context: EvaluationContext) -> Evaluation:
 
 _TEST_SMELL_PARTIAL = 1
 _TEST_SMELL_VIOLATION = 3
-
-
-def _is_test_path(path: str) -> bool:
-    parts = Path(path).parts
-    return bool(parts) and parts[0] == "tests" and path.endswith(".py")
 
 
 def detect_test_smells(node: Node, context: EvaluationContext) -> Evaluation:

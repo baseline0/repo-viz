@@ -334,6 +334,9 @@ _SUBPROCESS_CALLS = frozenset(
 )
 
 
+_TEST_TIER_DIRS = frozenset({"integration", "e2e", "contract", "host", "fixtures"})
+
+
 def _is_test_file(rel_path: str) -> bool:
     parts = Path(rel_path).parts
     if not parts or parts[0] != "tests":
@@ -341,7 +344,7 @@ def _is_test_file(rel_path: str) -> bool:
     name = parts[-1]
     if not (name.startswith("test_") and name.endswith(".py")):
         return False
-    return not (len(parts) >= 2 and parts[1] in {"integration", "e2e", "fixtures"})
+    return len(parts) < 2 or parts[1] not in _TEST_TIER_DIRS
 
 
 def _pytest_raises_broad(call: ast.Call) -> bool:
