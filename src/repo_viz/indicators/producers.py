@@ -490,6 +490,15 @@ def _handler_raises(handler: ast.ExceptHandler) -> bool:
     return any(isinstance(node, ast.Raise) for node in ast.walk(handler))
 
 
+def _handler_uses_bound_exception(handler: ast.ExceptHandler) -> bool:
+    """True when the handler body references the caught exception by its bound name."""
+    if handler.name is None:
+        return False
+    return any(
+        isinstance(node, ast.Name) and node.id == handler.name for node in ast.walk(handler) if node is not handler
+    )
+
+
 def _handler_catches_broad(handler: ast.ExceptHandler) -> bool:
     """True for a bare ``except:`` or one naming Exception/BaseException (incl. tuples)."""
     if handler.type is None:
@@ -571,10 +580,10 @@ def scan_exception_swallow(source: str, rel_path: str = "<module>") -> tuple[dic
         def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
             if node.type is None and not _handler_raises(node):
                 self._add("ES001", node.lineno, "Bare except: that never raises")
-            elif _handler_catches_broad(node) and not _handler_raises(node):
+            elif _handler_catches_broad(node) and not _handler_raises(node) and not _handler_uses_bound_exception(node):
                 caught = _dotted_name(node.type) if node.type is not None else ""
                 self._add("ES002", node.lineno, f"Broad catch of {caught or 'Exception'} never re-raised")
-            if _handler_body_is_noop(node) and not _handler_raises(node):
+            if _handler_body_is_noop(node) and not _handler_raises(node) and _handler_catches_broad(node):
                 self._add("ES003", node.lineno, "Handler body does nothing (swallow-and-continue)")
             self.generic_visit(node)
 
