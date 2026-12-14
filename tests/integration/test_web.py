@@ -54,7 +54,7 @@ def test_probes_and_artifacts(viewer_url: str) -> None:
         assert json.loads(response.read())["schema"] == "repo-viz/graph@1"
     with urllib.request.urlopen(viewer_url + "/config.json", timeout=2) as response:
         indicators = json.loads(response.read())["indicators"]
-        assert len(indicators) == 16
+        assert len(indicators) == 17
         blocking = next(item for item in indicators if item["id"] == "blocking_persistence")
         assert blocking["enabled"] is False
         test_smells = next(item for item in indicators if item["id"] == "test_smells")

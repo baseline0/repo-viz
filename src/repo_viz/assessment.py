@@ -48,6 +48,7 @@ class Antipattern:
     HYGIENE_ROT = "hygiene_rot"
     SATD_DEBT = "satd_debt"
     SECURITY_SMELL = "security_smell"
+    EXCEPTION_SWALLOW = "exception_swallow"
     TIGHT_COUPLING = "tight_coupling"
     GLOBAL_STATE = "global_state"
     UNINJECTED_DEPENDENCY = "uninjected_dependency"
@@ -226,6 +227,8 @@ def detect_antipatterns(node: Node, findings: Sequence[AuditFinding]) -> tuple[s
         patterns.append(Antipattern.SATD_DEBT)
     if "security" in finding_indicators:
         patterns.append(Antipattern.SECURITY_SMELL)
+    if "exception_swallow" in finding_indicators:
+        patterns.append(Antipattern.EXCEPTION_SWALLOW)
     if "blocking_persistence" in finding_indicators:
         patterns.append(Antipattern.BLOCKING_PERSISTENCE)
     if "global_state" in node.tags:

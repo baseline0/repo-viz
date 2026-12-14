@@ -306,3 +306,21 @@ def detect_test_smells(node: Node, context: EvaluationContext) -> Evaluation:
     if value >= _threshold(context, "partial", _TEST_SMELL_PARTIAL):
         return Evaluation(State.PARTIAL, value, evidence)
     return Evaluation(State.VERIFIED, value, evidence)
+
+
+_EXCEPTION_SWALLOW_PARTIAL = 1
+_EXCEPTION_SWALLOW_VIOLATION = 3
+
+
+def exception_swallow(node: Node, context: EvaluationContext) -> Evaluation:
+    """Exception-swallowing detector; producer required, applies to every tracked Python file."""
+    value = _produced(context, "exception_swallow", node)
+    if value is None:
+        return Evaluation(State.NA, None, "exception-swallow producer not configured")
+    locators = _produced_text(context, "exception_swallow_locators", node) or "no locators supplied"
+    evidence = f"{locators}; static ES001-ES004; provisional thresholds, no calibration snapshot"
+    if value >= _threshold(context, "violation", _EXCEPTION_SWALLOW_VIOLATION):
+        return Evaluation(State.VIOLATION, value, evidence)
+    if value >= _threshold(context, "partial", _EXCEPTION_SWALLOW_PARTIAL):
+        return Evaluation(State.PARTIAL, value, evidence)
+    return Evaluation(State.VERIFIED, value, evidence)

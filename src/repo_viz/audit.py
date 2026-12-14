@@ -37,6 +37,7 @@ ACTIONS: dict[str, str] = {
     "cochange": "Look for a shared abstraction behind these co-changes.",
     "blocking_persistence": "Bound the persistence wait and shorten the connection's lifetime.",
     "test_smells": "Remove unit-test smells (sleep, direct network/subprocess, broad raises, duplicate tests).",
+    "exception_swallow": "Replace swallowed exceptions with explicit handling or re-raised errors.",
 }
 
 SEVERITY = {State.VIOLATION: "high", State.PARTIAL: "medium"}

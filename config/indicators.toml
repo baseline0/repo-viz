@@ -216,3 +216,18 @@ evidence = "2026-11-29 v1 static AST scan (TS001-TS005: sleep, direct network, s
 # the named indicator; targets with no entry keep the indicator values above.
 # Shape: [targets."repo-name"."indicator-id"] with numeric threshold values.
 [targets]
+
+# Exception-swallowing slot (v1 producer-backed, enabled).
+[[indicators]]
+id = "exception_swallow"
+label = "Exception swallowing"
+glyph = "shield"
+position = 16
+colors = { verified = "#2dd4a7", na = "#64748b", partial = "#f59e0b", violation = "#f43f5e" }
+compute = "repo_viz.indicators.builtin:exception_swallow"
+enabled = true
+triggers = ["render", "change"]
+timeout_seconds = 5
+# Provisional: ES001-ES004 static AST scan (bare except, broad catch without re-raise, no-op handler, contextlib.suppress); provisional thresholds, no calibration snapshot
+thresholds = { partial = 1, violation = 3 }
+evidence = "2026-12-14 v1 static AST scan (ES001-ES004); provisional thresholds, no calibration snapshot"

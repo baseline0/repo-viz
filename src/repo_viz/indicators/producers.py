@@ -274,6 +274,8 @@ def collect_values(
     persistence_locators: dict[str, float | str] = dict(locators)
     test_smell_count_values: dict[str, float | str] = dict(count_test_smells(repo_root, paths))
     test_smell_locator_values: dict[str, float | str] = dict(locate_test_smells(repo_root, paths))
+    exception_swallow_count_values: dict[str, float | str] = dict(count_exception_swallow(repo_root, paths))
+    exception_swallow_locator_values: dict[str, float | str] = dict(locate_exception_swallow(repo_root, paths))
     result: dict[str, dict[str, float | str]] = {
         "satd": satd_values,
         "cochange": cochange_values,
@@ -281,6 +283,8 @@ def collect_values(
         "blocking_persistence_locators": persistence_locators,
         "test_smells": test_smell_count_values,
         "test_smell_locators": test_smell_locator_values,
+        "exception_swallow": exception_swallow_count_values,
+        "exception_swallow_locators": exception_swallow_locator_values,
     }
     return result
 
@@ -466,6 +470,141 @@ def locate_test_smells(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, s
             continue
         source = (repo_root / rel_path).read_text(encoding="utf-8", errors="ignore")
         findings = scan_test_smells(source, rel_path)
+        if findings:
+            locators[rel_path] = "; ".join(f"{item['path']}:{item['line']} {item['rule_id']}" for item in findings)
+    return locators
+
+
+# Exception-swallowing detector (ES001-ES004). "Swallowing" means the caught
+# exception cannot propagate: the handler never raises and catches everything
+# (ES001), catches the broad base classes without re-raising (ES002), does
+# nothing at all (ES003), or suppresses via contextlib (ES004).
+
+_EXCEPTION_SWALLOW_RULES = ("ES001", "ES002", "ES003", "ES004")
+_BROAD_EXCEPTION_NAMES = frozenset({"Exception", "BaseException"})
+_SUPPRESS_NAMES = frozenset({"suppress", "contextlib.suppress", "ignored", "contextlib.ignored"})
+
+
+def _handler_raises(handler: ast.ExceptHandler) -> bool:
+    """True when any statement in the handler body raises (re-raise or new error)."""
+    return any(isinstance(node, ast.Raise) for node in ast.walk(handler))
+
+
+def _handler_catches_broad(handler: ast.ExceptHandler) -> bool:
+    """True for a bare ``except:`` or one naming Exception/BaseException (incl. tuples)."""
+    if handler.type is None:
+        return True
+    types = handler.type.elts if isinstance(handler.type, ast.Tuple) else (handler.type,)
+    names = {_dotted_name(item) for item in types}
+    return bool(names & _BROAD_EXCEPTION_NAMES)
+
+
+def _handler_body_is_noop(handler: ast.ExceptHandler) -> bool:
+    """True when the handler body is only pass/continue/break or a constant expression."""
+    for stmt in handler.body:
+        if isinstance(stmt, (ast.Pass, ast.Continue, ast.Break)):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        return False
+    return True
+
+
+def _broad_suppress(call: ast.Call) -> bool:
+    """True for ``contextlib.suppress()`` with no or broad exception arguments."""
+    if _dotted_name(call.func) not in _SUPPRESS_NAMES:
+        return False
+    if not call.args:
+        return True
+    names = {_dotted_name(item) for item in call.args if isinstance(item, (ast.Name, ast.Attribute))}
+    return bool(names & _BROAD_EXCEPTION_NAMES)
+
+
+def scan_exception_swallow(source: str, rel_path: str = "<module>") -> tuple[dict[str, str | int], ...]:
+    """Return deterministic high-confidence exception-swallow findings for one file.
+
+    V1 rules (ES001-ES004) are static-only and apply to every tracked Python file.
+    Findings are dicts with rule_id/path/line/symbol/detail for audit.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return ()
+
+    findings: list[dict[str, str | int]] = []
+
+    class Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.symbol_stack: list[str] = ["<module>"]
+
+        @property
+        def symbol(self) -> str:
+            return self.symbol_stack[-1]
+
+        def _add(self, rule_id: str, line: int, detail: str) -> None:
+            findings.append(
+                {
+                    "rule_id": rule_id,
+                    "path": rel_path,
+                    "line": line,
+                    "symbol": self.symbol,
+                    "detail": detail,
+                }
+            )
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            self.symbol_stack.append(node.name)
+            self.generic_visit(node)
+            self.symbol_stack.pop()
+
+        def _handle_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            self.symbol_stack.append(node.name)
+            self.generic_visit(node)
+            self.symbol_stack.pop()
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self._handle_func(node)
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self._handle_func(node)
+
+        def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+            if node.type is None and not _handler_raises(node):
+                self._add("ES001", node.lineno, "Bare except: that never raises")
+            elif _handler_catches_broad(node) and not _handler_raises(node):
+                caught = _dotted_name(node.type) if node.type is not None else ""
+                self._add("ES002", node.lineno, f"Broad catch of {caught or 'Exception'} never re-raised")
+            if _handler_body_is_noop(node) and not _handler_raises(node):
+                self._add("ES003", node.lineno, "Handler body does nothing (swallow-and-continue)")
+            self.generic_visit(node)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if _broad_suppress(node):
+                self._add("ES004", node.lineno, "contextlib.suppress of a broad exception")
+            self.generic_visit(node)
+
+    Visitor().visit(tree)
+    findings.sort(key=lambda item: (int(item["line"]), str(item["rule_id"]), str(item["symbol"])))
+    return tuple(findings)
+
+
+def count_exception_swallow(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, float]:
+    """Count exception-swallow findings per tracked Python file."""
+    counts: dict[str, float] = {}
+    for rel_path in rel_paths:
+        source = (repo_root / rel_path).read_text(encoding="utf-8", errors="ignore")
+        findings = scan_exception_swallow(source, rel_path)
+        if findings:
+            counts[rel_path] = float(len(findings))
+    return counts
+
+
+def locate_exception_swallow(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, str]:
+    """Return operator-checkable locators for exception-swallow findings."""
+    locators: dict[str, str] = {}
+    for rel_path in rel_paths:
+        source = (repo_root / rel_path).read_text(encoding="utf-8", errors="ignore")
+        findings = scan_exception_swallow(source, rel_path)
         if findings:
             locators[rel_path] = "; ".join(f"{item['path']}:{item['line']} {item['rule_id']}" for item in findings)
     return locators
