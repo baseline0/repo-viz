@@ -76,6 +76,10 @@ def is_likely_class_instantiation(expr: ast.expr) -> bool:
     if name is not None:
         if name in _EXCLUDED_INSTANTIATIONS:
             return False
+        if name.endswith(
+            ("Error", "Kind", "State", "Config", "Result", "Metrics", "Node", "Edge", "Track", "Port", "Arc", "Visitor")
+        ):
+            return False
         # PascalCase / CamelCase: starts with uppercase, has lowercase, no underscore
         if len(name) > 1 and name[0].isupper() and not name.isupper() and "_" not in name:
             return True
