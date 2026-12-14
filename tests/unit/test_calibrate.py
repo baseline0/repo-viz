@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from typer.testing import CliRunner
 
 from repo_viz.calibrate import LABELS, build_calibration_report
@@ -86,7 +88,7 @@ def test_sample_size_zero_and_oversize_are_bounded() -> None:
     assert len(oversize["sample"]) == oversize["degraded_nodes"]
 
 
-def test_cli_calibrate_writes_report(tmp_path) -> None:
+def test_cli_calibrate_writes_report(tmp_path: Path) -> None:
     graph_path = tmp_path / "graph.json"
     results_path = tmp_path / "indicators.json"
     out = tmp_path / "calibration.json"

@@ -183,7 +183,7 @@ def _collect_type_imports(annotation: object, imports: set[str]) -> None:
         imports.add(f"from {annotation.__module__} import {annotation.__name__}")
 
 
-def _render_default(value) -> str:
+def _render_default(value: Any) -> str:
     """Render a default as source code; Path has a PosixPath repr that is not importable."""
     if isinstance(value, Path):
         return f"Path({str(value)!r})"
@@ -193,7 +193,7 @@ def _render_default(value) -> str:
     return repr(value)
 
 
-def _extract_default_value(param_default):
+def _extract_default_value(param_default: Any) -> Any:
     """Extract actual default value from parameter.
 
     Handles Typer Option/Argument objects that wrap the real default.
