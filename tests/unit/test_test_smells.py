@@ -196,12 +196,12 @@ def test_symbol_inherits_file_test_smell_signal() -> None:
     assert detect_test_smells(symbol, ctx).state is State.PARTIAL
 
 
-def test_config_slot_registered_but_disabled() -> None:
+def test_config_slot_registered_and_enabled() -> None:
     config = load_config(DEFAULT_INDICATOR_CONFIG)
     slot = next(item for item in config.indicators if item.id == "test_smells")
     assert slot.position == 15
-    assert slot.enabled is False
-    assert "test_smells" not in {item.id for item in config.enabled_for("render")}
+    assert slot.enabled is True
+    assert "test_smells" in {item.id for item in config.enabled_for("render")}
     assert validate_config(config)["ok"] is True
 
 

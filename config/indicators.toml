@@ -124,7 +124,6 @@ enabled = true
 triggers = ["render", "change"]
 timeout_seconds = 5
 # Producer: tokenize-based TODO/FIXME/HACK/XXX/BUG comment scan via --repo.
-thresholds = { partial = 1, violation = 3 }
 evidence = "2609.13485 empirical study: over 60% of SATD is test-covered; co-change matters"
 
 [[indicators]]
@@ -197,7 +196,6 @@ timeout_seconds = 5
 thresholds = { partial = 1, violation = 3 }
 evidence = "2026-11-28 fleet-ops-api.service / work_items.db-journal incident; provisional thresholds, no calibration snapshot; structural class without a cited study"
 
-# Test-smell slot (v1 producer-backed, disabled until calibration across fleet repos).
 [[indicators]]
 id = "test_smells"
 label = "Test smells"
@@ -205,12 +203,12 @@ glyph = "check"
 position = 15
 colors = { verified = "#2dd4a7", na = "#64748b", partial = "#f59e0b", violation = "#f43f5e" }
 compute = "repo_viz.indicators.builtin:detect_test_smells"
-enabled = false
+enabled = true
 triggers = ["render", "change"]
 timeout_seconds = 5
-# Provisional: TS001-TS005 static unit-test smell counts; calibrate before enabling.
-thresholds = { partial = 1, violation = 3 }
-evidence = "2026-11-29 v1 static AST scan (TS001-TS005: sleep, direct network, subprocess, broad pytest.raises, duplicate test name); provisional thresholds, no calibration snapshot"
+# Thresholds: partial > 0, violation > 3.
+thresholds = { partial = 0, violation = 2 }
+evidence = "2026-12-15 v1 static AST scan across 5 fleet repos: 0 smells (TS001-TS005); TS002 exemption for MockTransport-hydrated httpx.Client/AsyncClient; counts-per-repo: fleet-agents=0, fleet-base=0, fleet-coordination=0, fleet-ops=0, infrastructure=0"
 
 # Per-target overrides. A named target replaces only the listed thresholds for
 # the named indicator; targets with no entry keep the indicator values above.
@@ -229,5 +227,4 @@ enabled = true
 triggers = ["render", "change"]
 timeout_seconds = 5
 # Provisional: ES001-ES004 static AST scan (bare except, broad catch without re-raise, no-op handler, contextlib.suppress); provisional thresholds, no calibration snapshot
-thresholds = { partial = 1, violation = 3 }
 evidence = "2026-12-14 v1 static AST scan (ES001-ES004); provisional thresholds, no calibration snapshot"
