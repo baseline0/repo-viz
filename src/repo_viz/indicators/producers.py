@@ -374,6 +374,7 @@ def scan_test_smells(source: str, rel_path: str = "<test>") -> tuple[dict[str, s
 
     findings: list[dict[str, str | int]] = []
     imported_sleep = False
+    imported_asyncio_sleep = False
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.ImportFrom)
@@ -381,6 +382,12 @@ def scan_test_smells(source: str, rel_path: str = "<test>") -> tuple[dict[str, s
             and any(alias.name == "sleep" for alias in node.names)
         ):
             imported_sleep = True
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "asyncio"
+            and any(alias.name == "sleep" for alias in node.names)
+        ):
+            imported_asyncio_sleep = True
 
     seen_test_names: dict[tuple[str, ...], dict[str, int]] = {}
 
@@ -435,6 +442,14 @@ def scan_test_smells(source: str, rel_path: str = "<test>") -> tuple[dict[str, s
             dotted = _dotted_name(node.func)
             if dotted == "time.sleep" or (imported_sleep and dotted == "sleep"):
                 self._add("TS001", node.lineno, "Direct time.sleep() in unit test")
+            # asyncio.sleep and from asyncio import sleep
+            if dotted == "asyncio.sleep" or (imported_asyncio_sleep and dotted == "sleep"):
+                self._add("TS001", node.lineno, "Direct asyncio.sleep() in unit test")
+            # threading.Event().wait(N) or Event().wait(N) with constant timeout (blocking wall-clock wait)
+            if dotted in {"threading.Event.wait", "Event.wait"} and node.args:
+                first_arg = node.args[0]
+                if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, (int, float)):
+                    self._add("TS001", node.lineno, f"Direct {dotted}({first_arg.value}) in unit test")
             # TS002: skip when Client/AsyncClient uses a MockTransport (hermetic test)
             if dotted in {"httpx.Client", "httpx.AsyncClient"}:
                 has_mock_transport = any(

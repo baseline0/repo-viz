@@ -6,6 +6,7 @@ from pathlib import Path
 
 from repo_viz.assessment import DEFAULT_INDICATOR_CONFIG
 from repo_viz.audit import audit_component
+from repo_viz.constants import REPO_ROOT
 from repo_viz.indicators.builtin import detect_test_smells
 from repo_viz.indicators.producers import (
     collect_values,
@@ -121,6 +122,42 @@ def test_from_time_import_sleep_detected() -> None:
     assert [f["rule_id"] for f in findings] == ["TS001"]
 
 
+def test_asyncio_sleep_detected() -> None:
+    src = "import asyncio\n\ndef test_x():\n    asyncio.sleep(0.1)\n"
+    findings = scan_test_smells(src, "tests/unit/test_a.py")
+    assert [(f["rule_id"], f["line"]) for f in findings] == [("TS001", 4)]
+
+
+def test_from_asyncio_import_sleep_detected() -> None:
+    src = "from asyncio import sleep\n\ndef test_x():\n    sleep(0.5)\n"
+    findings = scan_test_smells(src, "tests/unit/test_a.py")
+    assert [f["rule_id"] for f in findings] == ["TS001"]
+
+
+def test_threading_event_wait_constant_detected() -> None:
+    src = "import threading\n\ndef test_x():\n    threading.Event().wait(0.5)\n"
+    findings = scan_test_smells(src, "tests/unit/test_a.py")
+    assert [(f["rule_id"], f["line"]) for f in findings] == [("TS001", 4)]
+    assert "threading.Event.wait" in findings[0]["detail"]
+
+
+def test_event_wait_constant_detected() -> None:
+    src = "from threading import Event\n\ndef test_x():\n    Event().wait(1.0)\n"
+    findings = scan_test_smells(src, "tests/unit/test_a.py")
+    assert [(f["rule_id"], f["line"]) for f in findings] == [("TS001", 4)]
+    assert "Event.wait" in findings[0]["detail"]
+
+
+def test_event_wait_no_timeout_not_flagged() -> None:
+    src = "import threading\n\ndef test_x():\n    e = threading.Event()\n    e.wait()\n"
+    assert scan_test_smells(src, "tests/unit/test_a.py") == ()
+
+
+def test_event_wait_variable_timeout_not_flagged() -> None:
+    src = "import threading\n\ndef test_x():\n    timeout = 5.0\n    threading.Event().wait(timeout)\n"
+    assert scan_test_smells(src, "tests/unit/test_a.py") == ()
+
+
 def test_counts_and_locators_only_for_unit_style_test_files(tmp_path: Path) -> None:
     (tmp_path / "tests" / "unit").mkdir(parents=True)
     (tmp_path / "tests" / "integration").mkdir(parents=True)
@@ -203,6 +240,26 @@ def test_config_slot_registered_and_enabled() -> None:
     assert slot.enabled is True
     assert "test_smells" in {item.id for item in config.enabled_for("render")}
     assert validate_config(config)["ok"] is True
+
+
+def test_config_no_diff_markers() -> None:
+    config_path = REPO_ROOT / "config" / "indicators.toml"
+    content = config_path.read_text()
+    lines = content.splitlines()
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if (
+            stripped.startswith("+++")
+            or stripped.startswith("---")
+            or (
+                stripped.startswith("@@")
+                and (" " in stripped or i + 1 < len(lines) and lines[i + 1].strip().startswith(("+", "-")))
+            )
+        ):
+            raise AssertionError(f"Diff marker found at line {i + 1} of config/indicators.toml: {line!r}")
+    import tomllib
+
+    tomllib.loads(config_path.read_text())  # raises on invalid TOML
 
 
 def test_audit_reports_test_smell_action() -> None:
