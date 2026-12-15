@@ -158,3 +158,10 @@ repos:
     files: (src/repo_viz/cli\.py|just/generated\.just|api_routes_autogen\.py)$
     stages:
     - pre-commit
+  - id: no-diff-markers
+    name: '[P1] Reject diff markers in TOML/YAML'
+    entry: bash -c 'grep -En "^[[:space:]]*((\+\+\+|---)|@@[^+].*)" "$@" && exit 1 || true'
+    language: system
+    files: \.(toml|ya?ml)$
+    stages:
+    - pre-commit
