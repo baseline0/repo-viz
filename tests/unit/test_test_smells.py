@@ -82,6 +82,15 @@ def test_ts002_direct_network_detected() -> None:
     assert [(f["rule_id"], f["line"]) for f in findings] == [("TS002", 4)]
 
 
+def test_ts002_mock_transport_hermetic_client_not_flagged() -> None:
+    src = (
+        "import httpx\n\n"
+        "def test_api():\n"
+        "    client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200)))\n"
+    )
+    assert scan_test_smells(src, "tests/unit/test_a.py") == ()
+
+
 def test_ts003_subprocess_detected() -> None:
     findings = scan_test_smells(_TS003, "tests/unit/test_a.py")
     assert [(f["rule_id"], f["line"]) for f in findings] == [("TS003", 4)]

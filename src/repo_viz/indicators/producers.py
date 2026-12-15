@@ -435,7 +435,16 @@ def scan_test_smells(source: str, rel_path: str = "<test>") -> tuple[dict[str, s
             dotted = _dotted_name(node.func)
             if dotted == "time.sleep" or (imported_sleep and dotted == "sleep"):
                 self._add("TS001", node.lineno, "Direct time.sleep() in unit test")
-            if dotted in _NETWORK_CALLS or dotted in _NETWORK_CTORS:
+            # TS002: skip when Client/AsyncClient uses a MockTransport (hermetic test)
+            if dotted in {"httpx.Client", "httpx.AsyncClient"}:
+                has_mock_transport = any(
+                    kw.arg == "transport" and _dotted_name(kw.value).endswith(".MockTransport") for kw in node.keywords
+                )
+                if has_mock_transport:
+                    pass  # hermetic; do not flag TS002
+                elif dotted in _NETWORK_CALLS or dotted in _NETWORK_CTORS:
+                    self._add("TS002", node.lineno, f"Direct network API call via {dotted} in unit test")
+            elif dotted in _NETWORK_CALLS or dotted in _NETWORK_CTORS:
                 self._add("TS002", node.lineno, f"Direct network API call via {dotted} in unit test")
             if dotted in _SUBPROCESS_CALLS:
                 self._add("TS003", node.lineno, f"Direct subprocess/shell invocation via {dotted} in unit test")
