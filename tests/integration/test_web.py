@@ -58,4 +58,30 @@ def test_probes_and_artifacts(viewer_url: str) -> None:
         blocking = next(item for item in indicators if item["id"] == "blocking_persistence")
         assert blocking["enabled"] is False
         test_smells = next(item for item in indicators if item["id"] == "test_smells")
-        assert test_smells["enabled"] is False
+        assert test_smells["enabled"] is True
+
+
+def test_config_indicator_enabled_states_match_config() -> None:
+    """Assert that integration test expectations for indicator enabled states match config/indicators.toml.
+
+    This regression test prevents config drift: if config/indicators.toml is changed to enable/disable
+    an indicator, this test will fail and alert the team to update the corresponding test assertion.
+    """
+    config = load_config(REPO_ROOT / "config" / "indicators.toml")
+    indicators = {item.id: item for item in config.indicators}
+
+    # blocking_persistence must be disabled per test_probes_and_artifacts expectations
+    blocking = indicators.get("blocking_persistence")
+    assert blocking is not None, "blocking_persistence indicator not found in config"
+    assert blocking.enabled is False, (
+        f"blocking_persistence.enabled should be False per test_probes_and_artifacts, "
+        f"but got {blocking.enabled}. Update test_probes_and_artifacts or config accordingly."
+    )
+
+    # test_smells must be enabled per test_probes_and_artifacts expectations
+    test_smells = indicators.get("test_smells")
+    assert test_smells is not None, "test_smells indicator not found in config"
+    assert test_smells.enabled is True, (
+        f"test_smells.enabled should be True per test_probes_and_artifacts, "
+        f"but got {test_smells.enabled}. Update test_probes_and_artifacts or config accordingly."
+    )
