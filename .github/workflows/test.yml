@@ -10,6 +10,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
+      - uses: extractions/setup-just@v4
       - run: uv sync --dev
       - run: just check
       - name: Run unit tests (1-minute gate)
