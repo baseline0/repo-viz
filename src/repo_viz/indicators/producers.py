@@ -300,7 +300,7 @@ def satd_counts(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, float]:
     return result
 
 
-_TEST_SMELL_RULES = ("TS001", "TS002", "TS003", "TS004", "TS005")
+_TEST_SMELL_RULES = ("TS001", "TS002", "TS003", "TS004", "TS005", "TS006", "TS007", "TS008")
 _NETWORK_CALLS = frozenset(
     {
         "httpx.get",
@@ -337,6 +337,11 @@ _SUBPROCESS_CALLS = frozenset(
     }
 )
 
+_MOCK_CONSTRUCTORS = frozenset({"Mock", "MagicMock", "AsyncMock", "NonCallableMock", "NonCallableMagicMock"})
+_MOCK_ASSERTION_PREFIXES = ("assert_called", "assert_not_called", "assert_any_call", "assert_has_calls")
+_MOCK_STATE_ATTRS = frozenset({"called", "call_count", "call_args", "call_args_list", "mock_calls", "method_calls"})
+_MOCK_HELPER_NAMES = frozenset({"call", "ANY", "sentinel"})
+_FACTORY_LITERALS = {"list": "[]", "dict": "{}", "set": "set()", "tuple": "()"}
 
 _TEST_TIER_DIRS = frozenset({"integration", "e2e", "contract", "host", "fixtures"})
 
@@ -361,10 +366,123 @@ def _pytest_raises_broad(call: ast.Call) -> bool:
     return exc in {"Exception", "BaseException"}
 
 
+def _root_name(expr: ast.expr) -> str:
+    """Name at the root of an attribute chain, or an empty string."""
+    while isinstance(expr, ast.Attribute):
+        expr = expr.value
+    return expr.id if isinstance(expr, ast.Name) else ""
+
+
+def _is_mock_constructor(dotted: str) -> bool:
+    parts = dotted.split(".")
+    return bool(parts) and (parts[-1] in _MOCK_CONSTRUCTORS or "patch" in parts)
+
+
+def _is_mock_assertion_call(call: ast.Call) -> bool:
+    return isinstance(call.func, ast.Attribute) and call.func.attr.startswith(_MOCK_ASSERTION_PREFIXES)
+
+
+def _mock_names(nodes: Iterable[ast.AST]) -> set[str]:
+    """Names bound to mocks: assignments, ``with ... as`` targets and ``mock*`` parameters."""
+    names: set[str] = set()
+    for node in nodes:
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            if not (isinstance(node.value, ast.Call) and _is_mock_constructor(_dotted_name(node.value.func))):
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names.update(target.id for target in targets if isinstance(target, ast.Name))
+        elif (
+            isinstance(node, ast.withitem)
+            and isinstance(node.context_expr, ast.Call)
+            and _is_mock_constructor(_dotted_name(node.context_expr.func))
+            and isinstance(node.optional_vars, ast.Name)
+        ):
+            names.add(node.optional_vars.id)
+        elif isinstance(node, ast.arg) and node.arg.startswith("mock"):
+            names.add(node.arg)
+    return names
+
+
+def _mock_use_count(nodes: Iterable[ast.AST], mock_names: set[str]) -> int:
+    """Mock arrangements and interactions in one test, ignoring mock assertions themselves."""
+    count = 0
+    for node in nodes:
+        if isinstance(node, ast.Call):
+            if _is_mock_constructor(_dotted_name(node.func)) or (
+                isinstance(node.func, ast.Name) and node.func.id in mock_names
+            ):
+                count += 1
+        elif (
+            isinstance(node, ast.Attribute)
+            and not node.attr.startswith(_MOCK_ASSERTION_PREFIXES)
+            and _root_name(node) in mock_names
+        ):
+            count += 1
+    return count
+
+
+def _assert_is_mock_only(test: ast.expr, mock_names: set[str]) -> bool:
+    """True when an assert only inspects mock state (``called``, ``call_count``, ...)."""
+    has_mock_state = any(isinstance(node, ast.Attribute) and node.attr in _MOCK_STATE_ATTRS for node in ast.walk(test))
+    if not has_mock_state:
+        return False
+    names = {node.id for node in ast.walk(test) if isinstance(node, ast.Name)}
+    return names <= mock_names | _MOCK_HELPER_NAMES
+
+
+def _is_model_class(node: ast.ClassDef) -> bool:
+    """True for a dataclass or Pydantic model declared in the scanned file."""
+    for decorator in node.decorator_list:
+        dotted = _dotted_name(decorator)
+        if dotted == "dataclass" or dotted.endswith(".dataclass"):
+            return True
+    return any(_dotted_name(base).endswith("BaseModel") for base in node.bases)
+
+
+def _factory_default(value: ast.expr) -> ast.expr | None:
+    literal = _FACTORY_LITERALS.get(_dotted_name(value))
+    return ast.parse(literal, mode="eval").body if literal is not None else None
+
+
+def _field_default(value: ast.expr) -> ast.expr | None:
+    if isinstance(value, ast.Call) and _dotted_name(value.func).split(".")[-1] in {"field", "Field"}:
+        for keyword in value.keywords:
+            if keyword.arg == "default":
+                return keyword.value
+            if keyword.arg == "default_factory":
+                return _factory_default(keyword.value)
+        return None
+    return value
+
+
+def _model_defaults(tree: ast.AST) -> dict[str, dict[str, ast.expr]]:
+    """Default field values of same-file dataclass/Pydantic models."""
+    result: dict[str, dict[str, ast.expr]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef) or not _is_model_class(node):
+            continue
+        defaults: dict[str, ast.expr] = {}
+        for statement in node.body:
+            if (
+                isinstance(statement, ast.AnnAssign)
+                and isinstance(statement.target, ast.Name)
+                and statement.value is not None
+            ):
+                default = _field_default(statement.value)
+                if default is not None:
+                    defaults[statement.target.id] = default
+        result[node.name] = defaults
+    return result
+
+
+def _same_expr(left: ast.expr, right: ast.expr) -> bool:
+    return ast.dump(left, include_attributes=False) == ast.dump(right, include_attributes=False)
+
+
 def scan_test_smells(source: str, rel_path: str = "<test>") -> tuple[dict[str, str | int], ...]:
     """Return deterministic high-confidence test-smell findings for one test file.
 
-    V1 rules (TS001-TS005) are static-only and scoped to unit-style test files by
+    V1 rules (TS001-TS008) are static-only and scoped to unit-style test files by
     the caller. Findings are dicts with rule_id/path/line/symbol/detail for audit.
     """
     try:
@@ -372,6 +490,7 @@ def scan_test_smells(source: str, rel_path: str = "<test>") -> tuple[dict[str, s
     except (SyntaxError, ValueError):
         return ()
 
+    model_defaults = _model_defaults(tree)
     findings: list[dict[str, str | int]] = []
     imported_sleep = False
     imported_asyncio_sleep = False
@@ -417,7 +536,8 @@ def scan_test_smells(source: str, rel_path: str = "<test>") -> tuple[dict[str, s
             self.scope.pop()
 
         def _handle_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-            if node.name.startswith("test_"):
+            is_test = node.name.startswith("test_")
+            if is_test:
                 key = tuple(self.scope)
                 seen = seen_test_names.setdefault(key, {})
                 if node.name in seen:
@@ -429,8 +549,82 @@ def scan_test_smells(source: str, rel_path: str = "<test>") -> tuple[dict[str, s
                 else:
                     seen[node.name] = node.lineno
             self.symbol_stack.append(node.name)
+            if is_test:
+                self._check_test(node)
             self.generic_visit(node)
             self.symbol_stack.pop()
+
+        def _check_test(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            nodes = tuple(_local_nodes(node))
+            asserts = [item for item in nodes if isinstance(item, ast.Assert)]
+            has_raises = any(
+                isinstance(item, ast.Call) and _dotted_name(item.func) in {"pytest.raises", "raises"} for item in nodes
+            )
+            if not asserts and not has_raises:
+                self._add("TS006", node.lineno, f"Test {node.name!r} has no assert or pytest.raises (smoke-only)")
+
+            mock_names = _mock_names(nodes)
+            mock_asserts = [item for item in nodes if isinstance(item, ast.Call) and _is_mock_assertion_call(item)]
+            if asserts or mock_asserts:
+                only_mock = all(_assert_is_mock_only(item.test, mock_names) for item in asserts)
+                if only_mock:
+                    self._add("TS007", node.lineno, "Only mock assertions in test")
+                else:
+                    uses = _mock_use_count(nodes, mock_names)
+                    if uses > 2 * len(asserts):
+                        self._add(
+                            "TS007",
+                            node.lineno,
+                            f"Mock-heavy test: {uses} mock uses vs {len(asserts)} assertion(s)",
+                        )
+
+            instances = self._model_instances(nodes)
+            for assertion in asserts:
+                self._check_tautology(assertion, instances)
+
+        @staticmethod
+        def _model_instances(nodes: Iterable[ast.AST]) -> dict[str, str]:
+            """Local names constructed as a same-file model with every field defaulted."""
+            instances: dict[str, str] = {}
+            for item in nodes:
+                if not isinstance(item, (ast.Assign, ast.AnnAssign)) or not isinstance(item.value, ast.Call):
+                    continue
+                call = item.value
+                if call.args or call.keywords or _dotted_name(call.func) not in model_defaults:
+                    continue
+                targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        instances[target.id] = _dotted_name(call.func)
+            return instances
+
+        def _check_tautology(self, assertion: ast.Assert, instances: dict[str, str]) -> None:
+            test = assertion.test
+            if isinstance(test, ast.Constant):
+                if bool(test.value):
+                    self._add("TS008", assertion.lineno, f"Tautological assertion of constant {test.value!r}")
+                return
+            if not isinstance(test, ast.Compare) or len(test.ops) != 1:
+                return
+            operation = test.ops[0]
+            left, right = test.left, test.comparators[0]
+            if isinstance(operation, (ast.Eq, ast.Is)) and _same_expr(left, right):
+                self._add("TS008", assertion.lineno, "Tautological comparison of an expression to itself")
+                return
+            if not isinstance(operation, (ast.Eq, ast.Is)):
+                return
+            for field_expr, other in ((left, right), (right, left)):
+                if not (isinstance(field_expr, ast.Attribute) and isinstance(field_expr.value, ast.Name)):
+                    continue
+                owner = instances.get(field_expr.value.id, "")
+                default = model_defaults.get(owner, {}).get(field_expr.attr)
+                if default is not None and _same_expr(default, other):
+                    self._add(
+                        "TS008",
+                        assertion.lineno,
+                        f"Tautological assertion of {owner}.{field_expr.attr} default",
+                    )
+                    return
 
         def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
             self._handle_func(node)

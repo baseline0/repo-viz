@@ -300,7 +300,7 @@ def detect_test_smells(node: Node, context: EvaluationContext) -> Evaluation:
     if value is None:
         return Evaluation(State.NA, None, "test-smell producer not configured")
     locators = _produced_text(context, "test_smell_locators", node) or "no locators supplied"
-    evidence = f"{locators}; static-only TS001-TS005; provisional thresholds, no calibration snapshot"
+    evidence = f"{locators}; static-only TS001-TS008; provisional thresholds, no calibration snapshot"
     if value >= _threshold(context, "violation", _TEST_SMELL_VIOLATION):
         return Evaluation(State.VIOLATION, value, evidence)
     if value >= _threshold(context, "partial", _TEST_SMELL_PARTIAL):

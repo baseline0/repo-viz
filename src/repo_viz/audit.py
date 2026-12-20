@@ -36,7 +36,7 @@ ACTIONS: dict[str, str] = {
     "cognitive_friction": "Flatten nested control flow in this component.",
     "cochange": "Look for a shared abstraction behind these co-changes.",
     "blocking_persistence": "Bound the persistence wait and shorten the connection's lifetime.",
-    "test_smells": "Remove unit-test smells (sleep, direct network/subprocess, broad raises, duplicate tests).",
+    "test_smells": "Remove unit-test smells (sleep, direct network/subprocess, broad raises, duplicate, smoke-only, mock-heavy, tautological tests).",
     "exception_swallow": "Replace swallowed exceptions with explicit handling or re-raised errors.",
 }
 

@@ -208,7 +208,7 @@ triggers = ["render", "change"]
 timeout_seconds = 5
 # Thresholds: partial > 0, violation > 3.
 thresholds = { partial = 0, violation = 2 }
-evidence = "2026-12-15 v1 static AST scan across 5 fleet repos: 0 smells (TS001-TS005); TS002 exemption for MockTransport-hydrated httpx.Client/AsyncClient; counts-per-repo: fleet-agents=0, fleet-base=0, fleet-coordination=0, fleet-ops=0, infrastructure=0"
+evidence = "2026-12-15 v1 static AST scan across 5 fleet repos: 0 smells (TS001-TS005); TS002 exemption for MockTransport-hydrated httpx.Client/AsyncClient; counts-per-repo: fleet-agents=0, fleet-base=0, fleet-coordination=0, fleet-ops=0, infrastructure=0; TS006-TS008 added 2026-12-20 without calibration"
 
 # Per-target overrides. A named target replaces only the listed thresholds for
 # the named indicator; targets with no entry keep the indicator values above.

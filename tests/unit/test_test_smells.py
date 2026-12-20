@@ -1,4 +1,4 @@
-"""Static test-smell producer (TS001-TS005) is deterministic and test-path scoped."""
+"""Static test-smell producer (TS001-TS008) is deterministic and test-path scoped."""
 
 from __future__ import annotations
 
@@ -23,21 +23,23 @@ import time
 
 def test_slow():
     time.sleep(0.1)
-    assert True
+    assert elapsed >= 0
 """
 
 _TS002 = """\
 import httpx
 
 def test_api():
-    httpx.get("https://example.test")
+    response = httpx.get("https://example.test")
+    assert response.status_code == 200
 """
 
 _TS003 = """\
 import subprocess
 
 def test_cmd():
-    subprocess.run(["echo", "ok"], check=True)
+    completed = subprocess.run(["echo", "ok"], check=True)
+    assert completed.returncode == 0
 """
 
 _TS004 = """\
@@ -50,15 +52,15 @@ def test_err():
 
 _TS005 = """\
 def test_same():
-    assert 1 == 1
+    assert compute() == 1
 
 def test_same():
-    assert 2 == 2
+    assert compute() == 2
 """
 
 _CLEAN = """\
 def test_ok():
-    assert 1 == 1
+    assert compute() == 42
 """
 
 
@@ -88,6 +90,7 @@ def test_ts002_mock_transport_hermetic_client_not_flagged() -> None:
         "import httpx\n\n"
         "def test_api():\n"
         "    client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200)))\n"
+        "    assert client is not None\n"
     )
     assert scan_test_smells(src, "tests/unit/test_a.py") == ()
 
@@ -108,6 +111,116 @@ def test_ts005_duplicate_test_name_detected() -> None:
     assert "first at line 1" in str(findings[0]["detail"])
 
 
+def test_ts006_smoke_only_test_detected() -> None:
+    src = "def test_smoke():\n    compute()\n"
+    findings = scan_test_smells(src, "tests/unit/test_a.py")
+    assert [(f["rule_id"], f["line"]) for f in findings] == [("TS006", 1)]
+    assert "smoke-only" in str(findings[0]["detail"])
+
+
+def test_ts006_assert_or_raises_not_flagged() -> None:
+    src = (
+        "import pytest\n\n"
+        "def test_asserted():\n"
+        "    assert compute() == 1\n\n"
+        "def test_raises():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        fail()\n"
+    )
+    assert scan_test_smells(src, "tests/unit/test_a.py") == ()
+
+
+def test_ts007_mock_heavy_test_detected() -> None:
+    src = (
+        "from unittest.mock import Mock\n\n"
+        "def test_heavy():\n"
+        "    first = Mock()\n"
+        "    second = Mock()\n"
+        "    first.value = 1\n"
+        "    second.value = 2\n"
+        "    assert run(first, second) == 3\n"
+    )
+    findings = scan_test_smells(src, "tests/unit/test_a.py")
+    assert [(f["rule_id"], f["line"]) for f in findings] == [("TS007", 3)]
+    assert "4 mock uses" in str(findings[0]["detail"])
+
+
+def test_ts007_only_mock_assertions_detected() -> None:
+    src = (
+        "def test_mock_only(mock_client):\n"
+        "    with pytest.raises(ValueError):\n"
+        '        mock_client.get("/")\n'
+        '    mock_client.get.assert_called_once_with("/")\n'
+    )
+    findings = scan_test_smells(src, "tests/unit/test_a.py")
+    assert [(f["rule_id"], f["line"]) for f in findings] == [("TS007", 1)]
+    assert "Only mock assertions" in str(findings[0]["detail"])
+
+
+def test_ts007_balanced_mocks_not_flagged() -> None:
+    src = (
+        "from unittest.mock import Mock\n\n"
+        "def test_balanced():\n"
+        "    client = Mock()\n"
+        "    assert run(client) == 1\n"
+        "    client.assert_called_once_with(1)\n"
+    )
+    assert scan_test_smells(src, "tests/unit/test_a.py") == ()
+
+
+def test_ts008_constant_and_self_comparison_detected() -> None:
+    src = "def test_tautologies():\n    value = compute()\n    assert True\n    assert value == value\n"
+    findings = scan_test_smells(src, "tests/unit/test_a.py")
+    assert [(f["rule_id"], f["line"]) for f in findings] == [("TS008", 3), ("TS008", 4)]
+
+
+def test_ts008_real_assertion_not_flagged() -> None:
+    src = "def test_real():\n    value = compute()\n    assert value == 42\n"
+    assert scan_test_smells(src, "tests/unit/test_a.py") == ()
+
+
+def test_ts008_dataclass_default_assertion_detected() -> None:
+    src = (
+        "from dataclasses import dataclass\n\n"
+        "@dataclass\n"
+        "class Item:\n"
+        '    name: str = "widget"\n\n'
+        "def test_default():\n"
+        "    item = Item()\n"
+        '    assert item.name == "widget"\n'
+    )
+    findings = scan_test_smells(src, "tests/unit/test_a.py")
+    assert [(f["rule_id"], f["line"]) for f in findings] == [("TS008", 9)]
+    assert "Item.name default" in str(findings[0]["detail"])
+
+
+def test_ts008_pydantic_default_assertion_detected() -> None:
+    src = (
+        "from pydantic import BaseModel, Field\n\n"
+        "class Item(BaseModel):\n"
+        '    name: str = Field(default="widget")\n\n'
+        "def test_default():\n"
+        "    item = Item()\n"
+        '    assert item.name == "widget"\n'
+    )
+    findings = scan_test_smells(src, "tests/unit/test_a.py")
+    assert [(f["rule_id"], f["line"]) for f in findings] == [("TS008", 8)]
+
+
+def test_ts008_model_value_after_change_not_flagged() -> None:
+    src = (
+        "from dataclasses import dataclass\n\n"
+        "@dataclass\n"
+        "class Item:\n"
+        '    name: str = "widget"\n\n'
+        "def test_value():\n"
+        "    item = Item()\n"
+        '    item.name = "custom"\n'
+        '    assert item.name == "custom"\n'
+    )
+    assert scan_test_smells(src, "tests/unit/test_a.py") == ()
+
+
 def test_clean_test_has_no_findings() -> None:
     assert scan_test_smells(_CLEAN, "tests/unit/test_a.py") == ()
 
@@ -117,44 +230,44 @@ def test_syntax_error_returns_no_findings() -> None:
 
 
 def test_from_time_import_sleep_detected() -> None:
-    src = "from time import sleep\n\ndef test_x():\n    sleep(1)\n"
+    src = "from time import sleep\n\ndef test_x():\n    sleep(1)\n    assert result == 1\n"
     findings = scan_test_smells(src, "tests/unit/test_a.py")
     assert [f["rule_id"] for f in findings] == ["TS001"]
 
 
 def test_asyncio_sleep_detected() -> None:
-    src = "import asyncio\n\ndef test_x():\n    asyncio.sleep(0.1)\n"
+    src = "import asyncio\n\ndef test_x():\n    asyncio.sleep(0.1)\n    assert result == 1\n"
     findings = scan_test_smells(src, "tests/unit/test_a.py")
     assert [(f["rule_id"], f["line"]) for f in findings] == [("TS001", 4)]
 
 
 def test_from_asyncio_import_sleep_detected() -> None:
-    src = "from asyncio import sleep\n\ndef test_x():\n    sleep(0.5)\n"
+    src = "from asyncio import sleep\n\ndef test_x():\n    sleep(0.5)\n    assert result == 1\n"
     findings = scan_test_smells(src, "tests/unit/test_a.py")
     assert [f["rule_id"] for f in findings] == ["TS001"]
 
 
 def test_threading_event_wait_constant_detected() -> None:
-    src = "import threading\n\ndef test_x():\n    threading.Event().wait(0.5)\n"
+    src = "import threading\n\ndef test_x():\n    threading.Event().wait(0.5)\n    assert result == 1\n"
     findings = scan_test_smells(src, "tests/unit/test_a.py")
     assert [(f["rule_id"], f["line"]) for f in findings] == [("TS001", 4)]
     assert "threading.Event.wait" in findings[0]["detail"]
 
 
 def test_event_wait_constant_detected() -> None:
-    src = "from threading import Event\n\ndef test_x():\n    Event().wait(1.0)\n"
+    src = "from threading import Event\n\ndef test_x():\n    Event().wait(1.0)\n    assert result == 1\n"
     findings = scan_test_smells(src, "tests/unit/test_a.py")
     assert [(f["rule_id"], f["line"]) for f in findings] == [("TS001", 4)]
     assert "Event.wait" in findings[0]["detail"]
 
 
 def test_event_wait_no_timeout_not_flagged() -> None:
-    src = "import threading\n\ndef test_x():\n    e = threading.Event()\n    e.wait()\n"
+    src = "import threading\n\ndef test_x():\n    e = threading.Event()\n    e.wait()\n    assert result == 1\n"
     assert scan_test_smells(src, "tests/unit/test_a.py") == ()
 
 
 def test_event_wait_variable_timeout_not_flagged() -> None:
-    src = "import threading\n\ndef test_x():\n    timeout = 5.0\n    threading.Event().wait(timeout)\n"
+    src = "import threading\n\ndef test_x():\n    timeout = 5.0\n    threading.Event().wait(timeout)\n    assert result == 1\n"
     assert scan_test_smells(src, "tests/unit/test_a.py") == ()
 
 
