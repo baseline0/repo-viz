@@ -9,13 +9,17 @@ higher is better, a value at or below the low/high break-even takes the worse st
 - ``complexity`` / ``churn`` — quantitative threshold evaluators.
 - ``hygiene`` / ``sentinel`` — typing and structural-smell evaluators.
 - ``coverage`` — optional evaluator; returns ``na`` unless coverage data is supplied.
+- ``_node_path`` / ``_produced`` — resolve a symbol to its enclosing file for
+  producers that report file-wide aggregates.
+- ``_produced_owned`` — exact-node lookup for symbol-owned producers; a symbol
+  never inherits its file's aggregate (used by ``exception_swallow``).
 """
 
 from __future__ import annotations
 
 from repo_viz.indicators.producers import _is_test_file as _is_test_path
 from repo_viz.indicators.spec import Evaluation, EvaluationContext, State
-from repo_viz.model import EdgeKind, Node
+from repo_viz.model import EdgeKind, Node, NodeKind
 
 _COMPLEXITY_PARTIAL = 10
 _COMPLEXITY_VIOLATION = 15
@@ -74,6 +78,24 @@ def _produced_text(context: EvaluationContext, metric: str, node: Node) -> str |
     found = values.get(_node_path(node, context))
     if found is None:
         found = values.get(node.id)
+    return str(found) if found is not None else None
+
+
+def _produced_owned(context: EvaluationContext, metric: str, node: Node) -> float | None:
+    """Read a producer value owned by this node; a symbol never inherits its file aggregate."""
+    values = context.values.get(metric, {})
+    found = values.get(node.id)
+    if found is None and node.kind is not NodeKind.SYMBOL:
+        found = values.get(_node_path(node, context))
+    return found if isinstance(found, (int, float)) else None
+
+
+def _produced_owned_text(context: EvaluationContext, metric: str, node: Node) -> str | None:
+    """Read an owned evidence string; a symbol falls back only to its own entry."""
+    values = context.values.get(metric, {})
+    found = values.get(node.id)
+    if found is None and node.kind is not NodeKind.SYMBOL:
+        found = values.get(_node_path(node, context))
     return str(found) if found is not None else None
 
 
@@ -313,11 +335,15 @@ _EXCEPTION_SWALLOW_VIOLATION = 3
 
 
 def exception_swallow(node: Node, context: EvaluationContext) -> Evaluation:
-    """Exception-swallowing detector; producer required, applies to every tracked Python file."""
-    value = _produced(context, "exception_swallow", node)
+    """Exception-swallowing detector; a finding belongs to its owning symbol.
+
+    The file node keeps the deliberate aggregate for ranking, while a symbol is
+    evaluated only from its own entry so one handler never stamps its siblings.
+    """
+    value = _produced_owned(context, "exception_swallow", node)
     if value is None:
-        return Evaluation(State.NA, None, "exception-swallow producer not configured")
-    locators = _produced_text(context, "exception_swallow_locators", node) or "no locators supplied"
+        return Evaluation(State.NA, None, "no exception-swallow finding owned by this node")
+    locators = _produced_owned_text(context, "exception_swallow_locators", node) or "no locators supplied"
     evidence = f"{locators}; static ES001-ES004; provisional thresholds, no calibration snapshot"
     if value >= _threshold(context, "violation", _EXCEPTION_SWALLOW_VIOLATION):
         return Evaluation(State.VIOLATION, value, evidence)

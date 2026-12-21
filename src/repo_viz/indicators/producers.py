@@ -5,6 +5,10 @@
 - ``satd_from_source`` — pure tokenize-based counter of debt markers in comments.
 - ``satd_counts`` — maps repo-relative file paths to marker counts.
 - ``blocking_persistence_from_source`` — bounded, scope-local detector for blocking persistence.
+- ``scan_exception_swallow`` — static ES001-ES004 findings; each carries the
+  owning node id, not just the enclosing file.
+- ``count_exception_swallow`` / ``locate_exception_swallow`` — file aggregates
+  plus one entry per owning symbol, so a handler is not stamped on its siblings.
 """
 
 from __future__ import annotations
@@ -751,7 +755,9 @@ def scan_exception_swallow(source: str, rel_path: str = "<module>") -> tuple[dic
     """Return deterministic high-confidence exception-swallow findings for one file.
 
     V1 rules (ES001-ES004) are static-only and apply to every tracked Python file.
-    Findings are dicts with rule_id/path/line/symbol/detail for audit.
+    Findings are dicts with rule_id/path/line/symbol/detail for audit; ``symbol``
+    is the owning node id: ``rel_path`` at module scope and
+    ``rel_path::Outer::inner`` inside a class or function.
     """
     try:
         tree = ast.parse(source)
@@ -762,11 +768,11 @@ def scan_exception_swallow(source: str, rel_path: str = "<module>") -> tuple[dic
 
     class Visitor(ast.NodeVisitor):
         def __init__(self) -> None:
-            self.symbol_stack: list[str] = ["<module>"]
+            self.owner_stack: list[str] = [rel_path]
 
         @property
-        def symbol(self) -> str:
-            return self.symbol_stack[-1]
+        def owner(self) -> str:
+            return self.owner_stack[-1]
 
         def _add(self, rule_id: str, line: int, detail: str) -> None:
             findings.append(
@@ -774,20 +780,20 @@ def scan_exception_swallow(source: str, rel_path: str = "<module>") -> tuple[dic
                     "rule_id": rule_id,
                     "path": rel_path,
                     "line": line,
-                    "symbol": self.symbol,
+                    "symbol": self.owner,
                     "detail": detail,
                 }
             )
 
         def visit_ClassDef(self, node: ast.ClassDef) -> None:
-            self.symbol_stack.append(node.name)
+            self.owner_stack.append(f"{self.owner}::{node.name}")
             self.generic_visit(node)
-            self.symbol_stack.pop()
+            self.owner_stack.pop()
 
         def _handle_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-            self.symbol_stack.append(node.name)
+            self.owner_stack.append(f"{self.owner}::{node.name}")
             self.generic_visit(node)
-            self.symbol_stack.pop()
+            self.owner_stack.pop()
 
         def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
             self._handle_func(node)
@@ -815,23 +821,45 @@ def scan_exception_swallow(source: str, rel_path: str = "<module>") -> tuple[dic
     return tuple(findings)
 
 
+_Finding = dict[str, str | int]
+
+
+def _findings_by_symbol(findings: tuple[_Finding, ...], rel_path: str) -> dict[str, list[_Finding]]:
+    """Group findings by owning symbol, leaving module-level findings to the file aggregate."""
+    by_owner: dict[str, list[_Finding]] = {}
+    for item in findings:
+        by_owner.setdefault(str(item["symbol"]), []).append(item)
+    by_owner.pop(rel_path, None)
+    return by_owner
+
+
+def _locator_text(items: Iterable[_Finding]) -> str:
+    return "; ".join(f"{item['path']}:{item['line']} {item['rule_id']}" for item in items)
+
+
 def count_exception_swallow(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, float]:
-    """Count exception-swallow findings per tracked Python file."""
+    """Count exception-swallow findings per file aggregate and per owning symbol."""
     counts: dict[str, float] = {}
     for rel_path in rel_paths:
         source = (repo_root / rel_path).read_text(encoding="utf-8", errors="ignore")
         findings = scan_exception_swallow(source, rel_path)
-        if findings:
-            counts[rel_path] = float(len(findings))
+        if not findings:
+            continue
+        counts[rel_path] = float(len(findings))
+        for owner, items in _findings_by_symbol(findings, rel_path).items():
+            counts[owner] = float(len(items))
     return counts
 
 
 def locate_exception_swallow(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, str]:
-    """Return operator-checkable locators for exception-swallow findings."""
+    """Return operator-checkable locators per file aggregate and per owning symbol."""
     locators: dict[str, str] = {}
     for rel_path in rel_paths:
         source = (repo_root / rel_path).read_text(encoding="utf-8", errors="ignore")
         findings = scan_exception_swallow(source, rel_path)
-        if findings:
-            locators[rel_path] = "; ".join(f"{item['path']}:{item['line']} {item['rule_id']}" for item in findings)
+        if not findings:
+            continue
+        locators[rel_path] = _locator_text(findings)
+        for owner, items in _findings_by_symbol(findings, rel_path).items():
+            locators[owner] = _locator_text(items)
     return locators

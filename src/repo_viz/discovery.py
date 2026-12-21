@@ -3,8 +3,15 @@
 ## Specification Map
 
 - ``module_dotted`` — repo-relative path to importable dotted module name.
-- ``build_hierarchy`` — root, directory membranes and file cells from tracked paths.
+- ``build_hierarchy`` — root, directory membranes and file cells from tracked paths;
+  rejects paths that are not repository-relative instead of building an empty node.
 - ``list_python_files`` — tracked ``*.py`` files, ignoring whatever git ignores.
+  A workspace root that is not itself a repository contributes the files of its
+  repository checkouts (symlinks followed), skipping non-repository entries and
+  checkouts with no Python files; with nothing to contribute it raises
+  ``NotARepositoryError`` naming the root.
+- ``NotARepositoryError`` — clear diagnostic for a target that is neither a
+  repository nor a workspace of repository checkouts.
 """
 
 from __future__ import annotations
@@ -16,12 +23,24 @@ from pathlib import Path
 from repo_viz.model import ROOT_ID, Node, NodeKind
 
 
+class NotARepositoryError(RuntimeError):
+    """The target is neither a git repository nor a workspace of repository checkouts."""
+
+
 def module_dotted(rel_path: str) -> str:
     """Return the dotted module name for a repo-relative ``.py`` path."""
     parts = rel_path.replace("\\", "/").removesuffix(".py").split("/")
     if parts and parts[-1] == "__init__":
         parts = parts[:-1]
     return ".".join(parts)
+
+
+def _relative_parts(path: str) -> tuple[str, ...]:
+    """Split a repository-relative path, rejecting forms that cannot name a node."""
+    parts = tuple(path.split("/"))
+    if not path or path.startswith("/") or any(part in {"", ".", ".."} for part in parts):
+        raise ValueError(f"hierarchy paths must be repository-relative: {path!r}")
+    return parts
 
 
 def build_hierarchy(rel_paths: Iterable[str], repo_label: str = "repo") -> tuple[Node, ...]:
@@ -40,7 +59,7 @@ def build_hierarchy(rel_paths: Iterable[str], repo_label: str = "repo") -> tuple
     }
     packages = {("/".join(path.split("/")[:-1])) for path in paths if path.endswith("__init__.py")}
     for path in paths:
-        parts = path.split("/")
+        parts = _relative_parts(path)
         for depth in range(1, len(parts)):
             membrane_id = "/".join(parts[:depth])
             parent = "/".join(parts[: depth - 1]) if depth > 1 else ROOT_ID
@@ -55,7 +74,7 @@ def build_hierarchy(rel_paths: Iterable[str], repo_label: str = "repo") -> tuple
                     tags=tags,
                 )
         file_id = path
-        parent = "/".join(parts[:-1]) if len(parts) > 1 else ROOT_ID
+        parent = "/".join(parts[:-1]) or ROOT_ID
         nodes[file_id] = Node(
             id=file_id,
             label=parts[-1],
@@ -74,21 +93,62 @@ def module_index(nodes: Iterable[Node]) -> dict[str, str]:
     }
 
 
-def list_python_files(repo_root: Path) -> tuple[str, ...]:
-    """List tracked Python files; fall back to a filesystem walk outside git."""
-    result = subprocess.run(
-        ["git", "ls-files", "-z", "--", "*.py"],
-        cwd=repo_root,
-        capture_output=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        return tuple(
-            path.as_posix()
-            for path in repo_root.rglob("*.py")
-            if ".git" not in path.parts and ".venv" not in path.parts
+def _git_python_files(repo_root: Path) -> tuple[str, ...] | None:
+    """Tracked Python files relative to ``repo_root``, or None when git cannot answer."""
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "-z", "--", "*.py"],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
         )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
     return tuple(item for item in result.stdout.decode("utf-8").split("\0") if item)
+
+
+def _filesystem_python_files(repo_root: Path) -> tuple[str, ...]:
+    """Repository-relative Python files on disk, for a checkout git cannot enumerate."""
+    return tuple(
+        path.relative_to(repo_root).as_posix()
+        for path in sorted(repo_root.rglob("*.py"))
+        if path.is_file() and ".git" not in path.parts and ".venv" not in path.parts
+    )
+
+
+def _repository_checkouts(root: Path) -> tuple[Path, ...]:
+    """Immediate child directories that are repository checkouts; symlinks are followed."""
+    return tuple(entry for entry in sorted(root.iterdir()) if entry.is_dir() and (entry / ".git").exists())
+
+
+def list_python_files(repo_root: Path) -> tuple[str, ...]:
+    """List tracked Python files, or the files of a workspace root's repository checkouts.
+
+    A directory that is not itself a repository is treated as a workspace root:
+    each immediate child that is a repository checkout (a directory or symlink
+    with a ``.git`` entry) contributes its tracked Python files under its own
+    name. Non-repository entries and checkouts with no Python files are skipped.
+    When the root is neither a repository nor a workspace of checkouts, the
+    diagnostic names the root instead of failing later on an empty node id.
+    """
+    if not repo_root.is_dir():
+        raise NotARepositoryError(f"{repo_root} is not a directory")
+    tracked = _git_python_files(repo_root)
+    if tracked is not None:
+        return tracked
+    paths: list[str] = []
+    for checkout in _repository_checkouts(repo_root):
+        files = _git_python_files(checkout)
+        if files is None:
+            files = _filesystem_python_files(checkout)
+        paths.extend(f"{checkout.name}/{item}" for item in files)
+    if not paths:
+        raise NotARepositoryError(
+            f"{repo_root} is not a git repository and holds no repository checkout with Python files"
+        )
+    return tuple(paths)
 
 
 def git_output(repo_root: Path, *args: str) -> str:
