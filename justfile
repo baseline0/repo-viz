@@ -102,10 +102,11 @@ test-fast:
 # ============================================================================
 # Recipes for import validation, code ownership, repository boundaries.
 
+# Lint import boundaries; --with supplies import-linter (not a project dependency).
 [group("audit")]
 check-imports:
     @echo "🔗 Checking import boundaries..."
-    uv run import-linter lint --config .importlinter
+    uv run --with import-linter import-linter lint --config .importlinter
 
 [group("audit")]
 check-boundaries:
@@ -146,13 +147,19 @@ agent-help:
 # ============================================================================
 # Recipes for validating governance rules and metadata.
 
+# Check this repo's entry in the fleet registry ($FLEET_REGISTRY, else $FLEET_ROOT/...); no repo has a .fleet/catalog-info.yaml.
+# The name comes from the origin remote, falling back to the directory name when there is no remote.
 [group("governance")]
 governance-check:
     @echo "⚖️  Checking governance compliance..."
-    @if [ -f .fleet/catalog-info.yaml ]; then \
-        echo "✓ Catalog info: .fleet/catalog-info.yaml"; \
+    @registry="${FLEET_REGISTRY:-${FLEET_ROOT:-$HOME/Projects}/fleet-coordination/registry/repos.yaml}"; \
+    name="$(basename -s .git "$(git remote get-url origin 2>/dev/null || basename "$PWD")")"; \
+    if [ ! -f "$registry" ]; then \
+        echo "⚠️  Registry not found: $registry (set FLEET_ROOT or FLEET_REGISTRY)"; \
+    elif grep -q "^  $name:" "$registry"; then \
+        echo "✓ $name is registered in $registry"; \
     else \
-        echo "⚠️  No .fleet/catalog-info.yaml found"; \
+        echo "⚠️  $name is not registered in $registry"; \
     fi
 
 [group("governance")]
@@ -183,12 +190,16 @@ check-security:
 [group("inventory")]
 inventory:
     @echo "📋 Repository metadata:"
-    @echo "  Name: $(shell basename $(pwd))"
-    @echo "  Path: $(pwd)"
-    @if [ -f .fleet/catalog-info.yaml ]; then \
-        echo "  ✓ Registered in fleet"; \
+    @registry="${FLEET_REGISTRY:-${FLEET_ROOT:-$HOME/Projects}/fleet-coordination/registry/repos.yaml}"; \
+    name="$(basename -s .git "$(git remote get-url origin 2>/dev/null || basename "$PWD")")"; \
+    echo "  Name: $name"; \
+    echo "  Path: $PWD"; \
+    if [ ! -f "$registry" ]; then \
+        echo "  ⚠️  Registry not found: $registry"; \
+    elif grep -q "^  $name:" "$registry"; then \
+        echo "  ✓ Registered in $registry"; \
     else \
-        echo "  ⚠️  Not yet registered"; \
+        echo "  ⚠️  Not registered in $registry"; \
     fi
 
 [group("inventory")]

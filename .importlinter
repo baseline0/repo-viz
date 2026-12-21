@@ -1,0 +1,29 @@
+[importlinter]
+root_package = repo_viz
+include_external_packages = True
+
+# Charter: repo-viz declares allowed_fleet_dependencies: [] (see docs/adr/009-typer-autogen-service.md).
+# It may use the standard library and third-party packages, never another fleet repo.
+[importlinter:contract:fleet-boundary]
+name = repo-viz has no fleet dependencies
+type = forbidden
+source_modules =
+    repo_viz
+forbidden_modules =
+    fleet_base
+    fleet_agents
+    fleet_ops
+    fleet_toolbox
+    fleet_coordination
+    fleet_spec
+
+# The CLI is the composition root. parsers (AST extraction), indicators (evaluation) and
+# autogen (recipe/route codegen) are independent sibling packages beneath it: none imports
+# another and none imports the CLI. model and constants are the shared vocabulary at the bottom.
+[importlinter:contract:package-layers]
+name = CLI over independent parsers, indicators and autogen; shared model at the bottom
+type = layers
+layers =
+    repo_viz.cli
+    repo_viz.parsers | repo_viz.indicators | repo_viz.autogen
+    repo_viz.model | repo_viz.constants
