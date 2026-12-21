@@ -2,7 +2,10 @@
 
 ## Specification Map
 
-- ``cyclomatic`` — branch count over an AST statement list.
+- ``cyclomatic`` — branch count over an AST statement list; ``match`` cases and
+  ``try``/``try*`` handlers are branches.
+- ``cognitive_complexity`` — nesting-aware score over an AST node or statement
+  list; ``match`` cases, guards and ``try*`` blocks follow ``if`` and ``try``.
 - ``loc`` — physical lines occupied by an AST node.
 - ``fan_counts`` — in/out degree per node from the leaf edge set.
 """
@@ -16,16 +19,26 @@ from itertools import chain
 
 from repo_viz.model import Edge, Node
 
-_BRANCH_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.IfExp, ast.Assert)
+_BRANCH_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.IfExp, ast.Assert)
 _BOOL_BRANCHES = (ast.And, ast.Or)
 
 
 def cyclomatic(statements: Iterable[ast.stmt]) -> int:
-    """Count decision points in a function body, starting from one linear path."""
+    """Count decision points in a function body, starting from one linear path.
+
+    A ``match`` contributes one branch per case, so a 5-case match is a 5-way
+    dispatch. ``try`` and ``try*`` contribute one branch per handler, so
+    ``except`` and ``except*`` score alike; the handler nodes are not counted
+    separately.
+    """
     score = 1
     for statement in statements:
         for node in ast.walk(statement):
-            if isinstance(node, _BRANCH_NODES):
+            if isinstance(node, ast.Match):
+                score += len(node.cases)
+            elif isinstance(node, (ast.Try, ast.TryStar)):
+                score += len(node.handlers)
+            elif isinstance(node, _BRANCH_NODES):
                 score += 1
             elif isinstance(node, ast.BoolOp) and isinstance(node.op, _BOOL_BRANCHES):
                 score += len(node.values) - 1
@@ -68,10 +81,31 @@ class _CognitiveVisitor(ast.NodeVisitor):
         self._decision(node, node.body, node.orelse)
 
     def visit_Try(self, node: ast.Try) -> None:
+        self._try_like(node)
+
+    def visit_TryStar(self, node: ast.TryStar) -> None:
+        self._try_like(node)
+
+    def _try_like(self, node: ast.Try | ast.TryStar) -> None:
         self._decision(
             node,
             chain(node.body, *(handler.body for handler in node.handlers), node.orelse, node.finalbody),
         )
+
+    def visit_Match(self, node: ast.Match) -> None:
+        """Each case is a branch; a case body nests one level under its case."""
+        self.visit(node.subject)
+        self.nesting += 1
+        for case in node.cases:
+            self.score += 1 + self.nesting
+            if case.guard is not None:
+                self.score += 1
+                self.visit(case.guard)
+            self.nesting += 1
+            for statement in case.body:
+                self.visit(statement)
+            self.nesting -= 1
+        self.nesting -= 1
 
     def visit_IfExp(self, node: ast.IfExp) -> None:
         self._decision(node)
