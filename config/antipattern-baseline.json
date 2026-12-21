@@ -1,0 +1,74 @@
+{
+  "digest_date": "2026-12-21",
+  "fleet_root": "/Users/alexiuk/projects",
+  "indicator_counts": {
+    "coupling_hub": {
+      "high": 411,
+      "low": 0,
+      "medium": 354,
+      "total": 765
+    },
+    "exception_swallow": {
+      "high": 498,
+      "low": 0,
+      "medium": 2400,
+      "total": 2898
+    },
+    "global_state": {
+      "high": 30,
+      "low": 0,
+      "medium": 103,
+      "total": 133
+    },
+    "god_component": {
+      "high": 53,
+      "low": 0,
+      "medium": 148,
+      "total": 201
+    },
+    "hygiene_rot": {
+      "high": 1171,
+      "low": 9997,
+      "medium": 6990,
+      "total": 18158
+    },
+    "satd_debt": {
+      "high": 122,
+      "low": 357,
+      "medium": 407,
+      "total": 886
+    },
+    "security_smell": {
+      "high": 3891,
+      "low": 0,
+      "medium": 0,
+      "total": 3891
+    },
+    "tight_coupling": {
+      "high": 1552,
+      "low": 0,
+      "medium": 12633,
+      "total": 14185
+    },
+    "unclassified": {
+      "high": 149,
+      "low": 7065,
+      "medium": 2704,
+      "total": 9918
+    },
+    "uninjected_dependency": {
+      "high": 1547,
+      "low": 0,
+      "medium": 12567,
+      "total": 14114
+    }
+  },
+  "note": "Ratchet baseline from the weekly sweep. Counts may only go down; regenerate deliberately after a reviewed reduction.",
+  "schema": "repo-viz-antipattern-baseline/1",
+  "severity_totals": {
+    "high": 4458,
+    "low": 17308,
+    "medium": 18029
+  },
+  "source_digest": "/Users/alexiuk/.fleet/reports/repo-viz/2026-12-21.json"
+}
