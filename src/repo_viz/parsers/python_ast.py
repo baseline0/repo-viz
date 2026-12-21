@@ -5,6 +5,8 @@
 - ``parse_source`` — pure entry point; takes source text, never touches the filesystem.
 - ``ParseResult`` — symbol nodes plus leaf edges for one module.
 - ``resolve_from`` — Python relative-import resolution against the containing package.
+- ``_function_tags`` / ``_class_tags`` — structural tags, including the ``role:`` tag
+  from ``repo_viz.roles`` (a role describes participation; it never suppresses a finding).
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from dataclasses import dataclass
 from repo_viz.classify import classify_call, is_ingress_decorator
 from repo_viz.metrics import cognitive_complexity, cyclomatic, is_untyped, loc
 from repo_viz.model import Edge, EdgeKind, Metrics, Node, NodeKind, Track
+from repo_viz.roles import class_role, function_role, role_tag
 
 EXTERNAL_ID = "external"
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -174,6 +177,7 @@ def _class_tags(node: ast.ClassDef) -> frozenset[str]:
         and (concrete_instantiations > 0 or uses_global)
     ):
         tags.update({"god_component", "uninjected_dependency"})
+    tags.add(role_tag(class_role(node)))
     return frozenset(tags)
 
 
@@ -184,7 +188,8 @@ def _function_tags(node: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[st
         dotted_name(decorator.func if isinstance(decorator, ast.Call) else decorator)
         for decorator in node.decorator_list
     ]
-    if any(name is not None and is_ingress_decorator(name) for name in decorators):
+    ingress = any(name is not None and is_ingress_decorator(name) for name in decorators)
+    if ingress:
         tags.add("ingress")
     tags.add("untyped" if is_untyped(node) else "typed")
     if has_global_state_access(node):
@@ -192,6 +197,7 @@ def _function_tags(node: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[st
     if has_singleton_access(node):
         tags.add("tight_coupling")
     tags.update(function_instantiation_tags(node))
+    tags.add(role_tag(function_role(node, ingress=ingress)))
     return frozenset(tags)
 
 

@@ -10,6 +10,7 @@
   repository checkouts (symlinks followed), skipping non-repository entries and
   checkouts with no Python files; with nothing to contribute it raises
   ``NotARepositoryError`` naming the root.
+- ``repository_checkouts`` — immediate child directories that are repository checkouts.
 - ``NotARepositoryError`` — clear diagnostic for a target that is neither a
   repository nor a workspace of repository checkouts.
 """
@@ -118,7 +119,7 @@ def _filesystem_python_files(repo_root: Path) -> tuple[str, ...]:
     )
 
 
-def _repository_checkouts(root: Path) -> tuple[Path, ...]:
+def repository_checkouts(root: Path) -> tuple[Path, ...]:
     """Immediate child directories that are repository checkouts; symlinks are followed."""
     return tuple(entry for entry in sorted(root.iterdir()) if entry.is_dir() and (entry / ".git").exists())
 
@@ -139,7 +140,7 @@ def list_python_files(repo_root: Path) -> tuple[str, ...]:
     if tracked is not None:
         return tracked
     paths: list[str] = []
-    for checkout in _repository_checkouts(repo_root):
+    for checkout in repository_checkouts(repo_root):
         files = _git_python_files(checkout)
         if files is None:
             files = _filesystem_python_files(checkout)

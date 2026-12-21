@@ -4,26 +4,37 @@ from __future__ import annotations
 
 import csv
 import json
+import subprocess
+from datetime import date
 from pathlib import Path
 
 from repo_viz.assessment import (
     Antipattern,
+    CouplingKind,
     RefactoringCandidate,
     RefactorTier,
     RepoAssessment,
+    apply_baseline_to_candidates,
+    assess_repo,
     assign_tier,
+    candidate_origin,
+    classify_coupling,
     compute_blast_radius,
     compute_change_cost,
     compute_roi,
     compute_squeeze,
     compute_squeeze_breakdown,
     detect_antipatterns,
+    is_coupling_hub,
+    is_test_path,
     write_assessment,
     write_csv_ledger,
 )
 from repo_viz.audit import AuditFinding
+from repo_viz.baseline import BaselineEntry, FalsePositiveBaseline, load_baseline, write_baseline
 from repo_viz.indicators.spec import State
 from repo_viz.model import Metrics, Node, NodeKind
+from repo_viz.roles import NodeRole
 
 
 def test_compute_change_cost_and_blast_radius() -> None:
@@ -256,3 +267,170 @@ def test_repo_assessment_serialization_and_ledger(tmp_path: Path) -> None:
         assert len(reader) == 1
         assert reader[0]["tier"] == "tier_a"
         assert reader[0]["node_id"] == "src/module.py"
+
+
+def _repo_with(tmp_path: Path, files: dict[str, str]) -> Path:
+    """A git checkout with staged files, enough for discovery and assessment."""
+    for name, content in files.items():
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    return tmp_path
+
+
+def _candidate(
+    node_id: str = "src/a.py",
+    antipatterns: tuple[str, ...] = (Antipattern.COUPLING_HUB,),
+) -> RefactoringCandidate:
+    return RefactoringCandidate(
+        node_id=node_id,
+        node_label=node_id.rsplit("/", 1)[-1],
+        path=node_id,
+        kind="file",
+        change_cost=2.0,
+        blast_radius=2.0,
+        lift=4.0,
+        squeeze=30.0,
+        structural_squeeze=30.0,
+        hygiene_squeeze=0.0,
+        roi=75.0,
+        tier=RefactorTier.TIER_B,
+        antipatterns=antipatterns,
+        suggested_actions=(),
+        findings_count=1,
+        metrics={"loc": 100},
+    )
+
+
+def test_source_and_test_candidates_are_tagged_and_ranked_separately(tmp_path: Path) -> None:
+    repo = _repo_with(
+        tmp_path,
+        {
+            "pkg/core.py": "def busy(a, b):\n    total = 0\n    for item in range(a):\n        if item % 2:\n            total += item\n        elif item % 3:\n            total -= item\n        else:\n            total += b\n    return total\n",
+            "tests/test_core.py": "def test_busy():\n    value = 3\n    assert value == 3\n",
+        },
+    )
+    assessment = assess_repo(repo)
+    by_id = {candidate.node_id: candidate for candidate in assessment.candidates}
+    assert by_id["pkg/core.py::busy"].origin == "source"
+    assert by_id["tests/test_core.py::test_busy"].origin == "test"
+    assert by_id["tests/test_core.py::test_busy"].path == "tests/test_core.py"
+
+    origins = [candidate.origin for candidate in assessment.candidates]
+    assert origins == sorted(origins, key=lambda origin: 0 if origin == "source" else 1)
+    source_ranks = [candidate.rank for candidate in assessment.candidates if candidate.origin == "source"]
+    test_ranks = [candidate.rank for candidate in assessment.candidates if candidate.origin == "test"]
+    assert source_ranks == list(range(1, len(source_ranks) + 1))
+    assert test_ranks == list(range(1, len(test_ranks) + 1))
+    assert assessment.origin_counts == {"source": len(source_ranks), "test": len(test_ranks)}
+
+    filtered = assess_repo(repo, source_only=True)
+    assert filtered.candidates
+    assert all(candidate.origin == "source" for candidate in filtered.candidates)
+    assert "test" not in filtered.origin_counts
+
+
+def test_test_path_detection_and_origin() -> None:
+    assert is_test_path("tests/unit/test_x.py")
+    assert is_test_path("tests")
+    assert not is_test_path("src/tests_helper.py")
+    assert not is_test_path(None)
+    assert candidate_origin("tests/test_x.py").value == "test"
+    assert candidate_origin("src/x.py").value == "source"
+
+
+def test_coupling_split_keeps_direction_and_reserves_hub_for_bottlenecks() -> None:
+    inbound = Metrics(fan_in=12, fan_out=1)
+    assert classify_coupling(inbound) is CouplingKind.INBOUND
+    assert not is_coupling_hub(inbound, NodeRole.ORCHESTRATOR)
+
+    outbound = Metrics(fan_in=1, fan_out=12)
+    assert classify_coupling(outbound) is CouplingKind.OUTBOUND
+    assert is_coupling_hub(outbound, NodeRole.ORCHESTRATOR)
+    assert not is_coupling_hub(outbound, NodeRole.DATA_MODEL)
+
+    both = Metrics(fan_in=10, fan_out=10)
+    assert classify_coupling(both) is CouplingKind.BIDIRECTIONAL
+    assert is_coupling_hub(both, NodeRole.DATA_MODEL)
+
+    node = Node(
+        id="src/mod.py::wide",
+        label="wide",
+        kind=NodeKind.SYMBOL,
+        parent="src/mod.py",
+        metrics=Metrics(fan_in=1, fan_out=20),
+    )
+    assert Antipattern.COUPLING_HUB not in detect_antipatterns(node, [], role=NodeRole.DATA_MODEL)
+    assert Antipattern.COUPLING_HUB in detect_antipatterns(node, [], role=NodeRole.ORCHESTRATOR)
+
+    inbound_node = Node(
+        id="src/mod.py::surface",
+        label="surface",
+        kind=NodeKind.SYMBOL,
+        parent="src/mod.py",
+        metrics=Metrics(fan_in=20, fan_out=0),
+    )
+    assert Antipattern.COUPLING_HUB not in detect_antipatterns(inbound_node, [], role=NodeRole.ORCHESTRATOR)
+
+
+def test_baseline_expected_is_rendered_and_ratcheted_not_suppressed() -> None:
+    candidate = _candidate()
+    baseline = FalsePositiveBaseline(
+        entries=(
+            BaselineEntry(
+                node="src/a.py",
+                antipattern=Antipattern.COUPLING_HUB,
+                reason="registry hub by design",
+                expires=date(2027, 1, 1),
+            ),
+            BaselineEntry(
+                node="src/gone.py",
+                antipattern=Antipattern.SATD_DEBT,
+                reason="debt was paid",
+                expires=date(2027, 1, 1),
+            ),
+        )
+    )
+    updated, outcome = apply_baseline_to_candidates([candidate], baseline, today=date(2026, 12, 21))
+    assert updated[0].antipatterns == candidate.antipatterns
+    assert updated[0].baseline_expected == (Antipattern.COUPLING_HUB,)
+    assert [entry.node for entry in outcome.stale] == ["src/gone.py"]
+    assert [entry.key for entry in outcome.ratcheted.entries] == [("src/a.py", Antipattern.COUPLING_HUB)]
+
+
+def test_assess_reads_and_prunes_the_per_repo_baseline(tmp_path: Path) -> None:
+    helpers = "\n".join(f"def helper_{index}():\n    return {index}" for index in range(8))
+    hub = "def hub():\n" + "\n".join(f"    helper_{index}()" for index in range(8))
+    repo = _repo_with(tmp_path, {"pkg/hub.py": f"{helpers}\n\n{hub}\n"})
+
+    first = assess_repo(repo)
+    target = next(candidate for candidate in first.candidates if candidate.antipatterns)
+    baseline_path = repo / "config" / "false-positive-baseline.toml"
+    write_baseline(
+        FalsePositiveBaseline(
+            entries=(
+                BaselineEntry(
+                    node=target.node_id,
+                    antipattern=target.antipatterns[0],
+                    reason="reviewed",
+                    expires=date(2027, 1, 1),
+                ),
+                BaselineEntry(
+                    node="pkg/gone.py",
+                    antipattern=Antipattern.SATD_DEBT,
+                    reason="stale",
+                    expires=date(2027, 1, 1),
+                ),
+            )
+        ),
+        baseline_path,
+    )
+
+    second = assess_repo(repo, prune_baseline=True)
+    assert second.baseline_report["matched"] == 1
+    assert second.baseline_report["ratcheted_entries"] == 1
+    assert [entry.key for entry in load_baseline(baseline_path).entries] == [(target.node_id, target.antipatterns[0])]
+    kept = next(candidate for candidate in second.candidates if candidate.node_id == target.node_id)
+    assert kept.baseline_expected == (target.antipatterns[0],)

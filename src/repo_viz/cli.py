@@ -6,6 +6,8 @@
 - ``summary`` — print counts from a snapshot.
 - ``evaluate_indicators`` — run configured evaluators with optional producers.
 - ``check_indicators`` — validate config and resolve every evaluator target.
+- ``assess`` / ``assess_fleet`` — ROI-ranked refactoring candidates, filterable to
+  source with ``--source-only``; ``assess`` can ratchet a baseline with ``--baseline-prune``.
 - ``review_digests`` — emit canonical review digests for stored structural artifacts.
 - ``serve`` — block on the built viewer's static server.
 """
@@ -279,6 +281,12 @@ def assess(
     out: str = typer.Option("", "--out", help="Optional output JSON path for the assessment report"),
     days: int = typer.Option(30, "--days", min=0, help="Window for git churn"),
     config: str = typer.Option("", "--config", help="Optional indicator configuration path"),
+    source_only: bool = typer.Option(False, "--source-only", help="Drop test-tier candidates"),
+    baseline_prune: bool = typer.Option(
+        False,
+        "--baseline-prune",
+        help="Rewrite the false-positive baseline with stale and expired entries removed",
+    ),
     json_output: bool = JsonOption,
 ) -> dict[str, Any]:
     """Assess a repository, computing Lift, Squeeze, and ROI-ranked refactoring candidates."""
@@ -289,6 +297,8 @@ def assess(
             repo,
             days=days,
             config_path=Path(config) if config else None,
+            source_only=source_only,
+            prune_baseline=baseline_prune,
         )
         payload = assessment.to_dict()
         if out:
@@ -309,6 +319,7 @@ def assess_fleet(
     csv: str = typer.Option("", "--csv", help="Optional output CSV path for the candidate ledger"),
     days: int = typer.Option(30, "--days", min=0, help="Window for git churn"),
     config: str = typer.Option("", "--config", help="Optional indicator configuration path"),
+    source_only: bool = typer.Option(False, "--source-only", help="Drop test-tier candidates"),
     json_output: bool = JsonOption,
 ) -> dict[str, Any]:
     """Walk all fleet and tool repositories, compiling a unified antipattern and refactoring ledger."""
@@ -321,6 +332,7 @@ def assess_fleet(
             patterns=pattern_list,
             days=days,
             config_path=Path(config) if config else None,
+            source_only=source_only,
         )
         payload = fleet_assessment.to_dict()
         if out:

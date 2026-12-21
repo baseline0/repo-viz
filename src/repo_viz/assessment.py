@@ -8,8 +8,14 @@
 - ``compute_squeeze_breakdown`` — separate structural debt from capped hygiene noise.
 - ``compute_roi`` — calculate ROI = squeeze / (change_cost + blast_radius) * 10.
 - ``assign_tier`` — classify candidates into Tier A/B/C/D actionability buckets.
+- ``classify_coupling`` / ``is_coupling_hub`` — split fan-in from fan-out; a hub needs
+  both directions high, or high fan-out outside a data model.
 - ``detect_antipatterns`` — classify architectural and code-health smells.
-- ``assess_repo`` — assess a repository and rank refactoring proposals by ROI and Tier.
+- ``is_test_path`` / ``candidate_origin`` — separate test-tier candidates from source.
+- ``node_role`` — resolve a node's role, letting a file inherit its children's majority.
+- ``apply_baseline_to_candidates`` — mark baseline-expected antipatterns and ratchet down.
+- ``assess_repo`` — assess a repository and rank refactoring proposals by ROI and Tier,
+  separately per origin (source and test).
 - ``walk_fleet`` — assess all matching fleet and tool repositories.
 """
 
@@ -18,21 +24,30 @@ from __future__ import annotations
 import csv
 import json
 import os
-from collections import Counter
-from collections.abc import Sequence
-from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 from repo_viz.audit import AuditFinding, AuditReport, audit_component
+from repo_viz.baseline import (
+    DEFAULT_BASELINE_RELPATH,
+    BaselineOutcome,
+    FalsePositiveBaseline,
+    evaluate_baseline,
+    load_baseline,
+    write_baseline,
+)
 from repo_viz.constants import CONFIG_DIR
 from repo_viz.discovery import list_python_files
 from repo_viz.indicators.producers import collect_values
 from repo_viz.indicators.registry import evaluate
 from repo_viz.indicators.spec import EvaluationContext, load_config
 from repo_viz.model import Metrics, Node, NodeKind
+from repo_viz.roles import NodeRole, is_expected_for_role, role_from_tags
 from repo_viz.snapshot import build_snapshot
 
 ASSESSMENT_SCHEMA = "repo-viz/assessment@2"
@@ -60,6 +75,23 @@ class RefactorTier(StrEnum):
     TIER_B = "tier_b"  # High Squeeze, High Blast Radius -> Needs Architectural ADR / Human Review
     TIER_C = "tier_c"  # Hygiene / Style Backlog -> Pre-commit Ratchet / Linter candidate
     TIER_D = "tier_d"  # High Cost, Low Squeeze -> Defer (Deficit Trap)
+
+
+class CandidateOrigin(StrEnum):
+    SOURCE = "source"
+    TEST = "test"
+
+
+class CouplingKind(StrEnum):
+    """Which direction(s) of a node's coupling dominate."""
+
+    INBOUND = "inbound"
+    OUTBOUND = "outbound"
+    BIDIRECTIONAL = "bidirectional"
+    BALANCED = "balanced"
+
+
+_COUPLING_DIMENSION = 8  # one direction is "high" at this degree; the old total-only gate hid inbound hubs
 
 
 def compute_change_cost(metrics: Metrics) -> float:
@@ -111,6 +143,21 @@ def compute_lift(metrics: Metrics) -> float:
     return round(cost + caller_risk, 2)
 
 
+def _finding_points(finding: AuditFinding) -> float:
+    """Nominal structural points for one non-hygiene finding."""
+    if finding.indicator_id in ("boundary", "arch_drift"):
+        return 20.0 if finding.severity == "high" else 8.0
+    if finding.indicator_id == "sentinel":
+        return 15.0
+    if finding.indicator_id == "coupling":
+        return 10.0
+    if finding.indicator_id == "satd":
+        return 5.0
+    if finding.indicator_id == "security":
+        return 10.0 if finding.severity == "high" else 4.0
+    return 10.0 if finding.severity == "high" else 4.0
+
+
 def compute_squeeze_breakdown(
     findings: Sequence[AuditFinding],
     metrics: Metrics,
@@ -126,18 +173,8 @@ def compute_squeeze_breakdown(
     for finding in findings:
         if finding.indicator_id == "hygiene":
             hygiene_findings += 1
-        elif finding.indicator_id in ("boundary", "arch_drift"):
-            structural += 20.0 if finding.severity == "high" else 8.0
-        elif finding.indicator_id == "sentinel":
-            structural += 15.0
-        elif finding.indicator_id == "coupling":
-            structural += 10.0
-        elif finding.indicator_id == "satd":
-            structural += 5.0
-        elif finding.indicator_id == "security":
-            structural += 10.0 if finding.severity == "high" else 4.0
         else:
-            structural += 10.0 if finding.severity == "high" else 4.0
+            structural += _finding_points(finding)
 
     # Cap hygiene points so typing noise cannot swamp architectural debt (max 4.0 pts)
     hygiene = min(hygiene_findings, 2) * 2.0
@@ -171,6 +208,33 @@ def compute_roi(squeeze: float, change_cost: float, blast_radius: float) -> floa
     return round((squeeze / total_effort) * 10.0, 2)
 
 
+def classify_coupling(metrics: Metrics) -> CouplingKind:
+    """Name which direction(s) of coupling dominate for a node."""
+    high_in = metrics.fan_in >= _COUPLING_DIMENSION
+    high_out = metrics.fan_out >= _COUPLING_DIMENSION
+    if high_in and high_out:
+        return CouplingKind.BIDIRECTIONAL
+    if high_in:
+        return CouplingKind.INBOUND
+    if high_out:
+        return CouplingKind.OUTBOUND
+    return CouplingKind.BALANCED
+
+
+def is_coupling_hub(metrics: Metrics, role: NodeRole | None = None) -> bool:
+    """A hub needs high fan-in and fan-out, or high fan-out outside a data model.
+
+    Inbound-only nodes (widely imported leaves) are not hubs: they are stable
+    surfaces, not bottlenecks. A data model's fan-out is usually field access,
+    so it is split out rather than rewarded with a hub label.
+    """
+    high_in = metrics.fan_in >= _COUPLING_DIMENSION
+    high_out = metrics.fan_out >= _COUPLING_DIMENSION
+    if high_in and high_out:
+        return True
+    return high_out and role is not NodeRole.DATA_MODEL
+
+
 def assign_tier(
     squeeze: float,
     structural_squeeze: float,
@@ -200,7 +264,12 @@ def assign_tier(
     return RefactorTier.TIER_D
 
 
-def detect_antipatterns(node: Node, findings: Sequence[AuditFinding]) -> tuple[str, ...]:
+def detect_antipatterns(
+    node: Node,
+    findings: Sequence[AuditFinding],
+    *,
+    role: NodeRole | None = None,
+) -> tuple[str, ...]:
     """Identify architectural and structural antipatterns for a node."""
     patterns: list[str] = []
     metrics = node.metrics
@@ -213,8 +282,8 @@ def detect_antipatterns(node: Node, findings: Sequence[AuditFinding]) -> tuple[s
     if metrics.cognitive_complexity >= 15 and metrics.churn_30d >= 3:
         patterns.append(Antipattern.COGNITIVE_HOTSPOT)
 
-    # Coupling hub: high in-and-out degrees creating architectural bottleneck
-    if (metrics.fan_in + metrics.fan_out) >= 15:
+    # Coupling hub: bidirectional bottleneck, or outbound outside a data model
+    if is_coupling_hub(metrics, role):
         patterns.append(Antipattern.COUPLING_HUB)
 
     # Smells detected via findings and AST tags
@@ -261,6 +330,15 @@ class RefactoringCandidate:
     suggested_actions: tuple[str, ...]
     findings_count: int
     metrics: dict[str, Any]
+    origin: str = CandidateOrigin.SOURCE.value
+    role: str = NodeRole.ORCHESTRATOR.value
+    coupling_kind: str = CouplingKind.BALANCED.value
+    fan_in: int = 0
+    fan_out: int = 0
+    rank: int = 0
+    expected_for_role: tuple[str, ...] = ()
+    expected_squeeze: float = 0.0
+    baseline_expected: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -285,6 +363,8 @@ class RepoAssessment:
     tier_counts: dict[str, int]
     antipattern_counts: dict[str, int]
     candidates: tuple[RefactoringCandidate, ...]
+    origin_counts: dict[str, int] = field(default_factory=dict)
+    baseline_report: dict[str, Any] = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     schema: str = ASSESSMENT_SCHEMA
 
@@ -312,13 +392,73 @@ class FleetAssessment:
         return asdict(self)
 
 
+def is_test_path(path: str | None) -> bool:
+    """True when a path lives under a ``tests/`` directory."""
+    if not path:
+        return False
+    return "tests" in Path(path).parts
+
+
+def candidate_origin(path: str | None) -> CandidateOrigin:
+    """Source or test tier for one candidate path."""
+    return CandidateOrigin.TEST if is_test_path(path) else CandidateOrigin.SOURCE
+
+
+def _resolve_path(node: Node, nodes_by_id: Mapping[str, Node]) -> str | None:
+    """Resolve a symbol to its enclosing file path through the parent chain."""
+    current: Node | None = node
+    seen: set[str] = set()
+    while current is not None and current.path is None and current.parent is not None:
+        if current.parent in seen:
+            break
+        seen.add(current.parent)
+        current = nodes_by_id.get(current.parent)
+    return current.path if current is not None else None
+
+
+def node_role(node: Node, child_roles: Sequence[NodeRole] = ()) -> NodeRole:
+    """Resolve one node's role; a file without a tag takes its children's majority."""
+    role = role_from_tags(node.tags)
+    if role is NodeRole.ORCHESTRATOR and node.kind is NodeKind.FILE and child_roles:
+        return Counter(child_roles).most_common(1)[0][0]
+    return role
+
+
+def apply_baseline_to_candidates(
+    candidates: Sequence[RefactoringCandidate],
+    baseline: FalsePositiveBaseline,
+    *,
+    today: date | None = None,
+) -> tuple[tuple[RefactoringCandidate, ...], BaselineOutcome]:
+    """Mark baseline-expected antipatterns on candidates and report the ratchet."""
+    observed = {(candidate.node_id, pattern) for candidate in candidates for pattern in candidate.antipatterns}
+    outcome = evaluate_baseline(baseline, observed, today=today)
+    updated = tuple(
+        replace(
+            candidate,
+            baseline_expected=outcome.expected_for(candidate.node_id, candidate.antipatterns),
+        )
+        for candidate in candidates
+    )
+    return updated, outcome
+
+
 def assess_repo(
     repo_path: Path,
     *,
     days: int = 30,
     config_path: Path | None = None,
+    source_only: bool = False,
+    baseline_path: Path | None = None,
+    prune_baseline: bool = False,
 ) -> RepoAssessment:
-    """Run full static analysis on a repository and rank refactoring proposals by ROI and Tier."""
+    """Run full static analysis on a repository and rank refactoring proposals by ROI and Tier.
+
+    Source and test candidates are ranked separately (each origin restarts at rank
+    1). ``source_only`` drops test-tier candidates. A per-repo baseline at
+    ``config/false-positive-baseline.toml`` marks expected antipatterns and is
+    ratcheted down when ``prune_baseline`` is set.
+    """
     repo = repo_path.resolve()
     repo_name = repo.name
     resolved_config = config_path or DEFAULT_INDICATOR_CONFIG
@@ -329,9 +469,28 @@ def assess_repo(
     context = EvaluationContext(graph=snapshot, trigger="render", values=values)
     results = evaluate(load_config(resolved_config), context)
 
+    nodes_by_id = {node.id: node for node in snapshot.nodes}
+    path_by_id = {node.id: _resolve_path(node, nodes_by_id) for node in snapshot.nodes}
+    origin_by_id = {node.id: candidate_origin(path_by_id[node.id]) for node in snapshot.nodes}
+    base_roles = {node.id: role_from_tags(node.tags) for node in snapshot.nodes}
+    child_roles: dict[str, list[NodeRole]] = defaultdict(list)
+    for node in snapshot.nodes:
+        if node.parent is not None:
+            child_roles[node.parent].append(base_roles[node.id])
+    role_by_id = {node.id: node_role(node, child_roles.get(node.id, ())) for node in snapshot.nodes}
+
+    resolved_baseline = baseline_path or (repo / DEFAULT_BASELINE_RELPATH)
+    if baseline_path is not None:
+        baseline = load_baseline(baseline_path)
+    elif resolved_baseline.is_file():
+        baseline = load_baseline(resolved_baseline)
+    else:
+        baseline = None
+
     candidates: list[RefactoringCandidate] = []
     antipattern_counter: Counter[str] = Counter()
     tier_counter: Counter[str] = Counter()
+    origin_counter: Counter[str] = Counter()
     degraded_node_ids: set[str] = set()
 
     # Analyze all concrete file and symbol nodes (skip root container '.' and external)
@@ -340,20 +499,39 @@ def assess_repo(
             continue
         if node.kind is NodeKind.MEMBRANE and not node.path:
             continue
+        origin = origin_by_id[node.id]
+        if source_only and origin is CandidateOrigin.TEST:
+            continue
 
+        role = role_by_id[node.id]
         report: AuditReport = audit_component(snapshot, results, node.id)
-        findings = report.findings
+        findings = tuple(
+            replace(finding, expected_for_role=is_expected_for_role(role, finding.indicator_id))
+            for finding in report.findings
+        )
+        expected_indicators = tuple(sorted({finding.indicator_id for finding in findings if finding.expected_for_role}))
+        expected_squeeze = round(
+            sum(
+                _finding_points(finding)
+                for finding in findings
+                if finding.expected_for_role and finding.indicator_id != "hygiene"
+            )
+            + min(sum(1 for finding in findings if finding.expected_for_role and finding.indicator_id == "hygiene"), 2)
+            * 2.0,
+            2,
+        )
         change_cost = compute_change_cost(node.metrics)
         blast_radius = compute_blast_radius(node, node.metrics)
         lift = round(change_cost + blast_radius, 2)
         squeeze, struct_sq, hyg_sq = compute_squeeze_breakdown(findings, node.metrics)
         roi = compute_roi(squeeze, change_cost, blast_radius)
-        antipatterns = detect_antipatterns(node, findings)
+        antipatterns = detect_antipatterns(node, findings, role=role)
         tier = assign_tier(squeeze, struct_sq, change_cost, blast_radius, roi, antipatterns)
 
         if findings or antipatterns or squeeze > 0:
             degraded_node_ids.add(node.id)
             tier_counter[tier.value] += 1
+            origin_counter[origin.value] += 1
             for ap in antipatterns:
                 antipattern_counter[ap] += 1
 
@@ -361,7 +539,7 @@ def assess_repo(
                 RefactoringCandidate(
                     node_id=node.id,
                     node_label=node.label,
-                    path=node.path,
+                    path=path_by_id[node.id],
                     kind=node.kind.value,
                     change_cost=change_cost,
                     blast_radius=blast_radius,
@@ -375,14 +553,45 @@ def assess_repo(
                     suggested_actions=report.suggested_actions,
                     findings_count=len(findings),
                     metrics=asdict(node.metrics),
+                    origin=origin.value,
+                    role=role.value,
+                    coupling_kind=classify_coupling(node.metrics).value,
+                    fan_in=node.metrics.fan_in,
+                    fan_out=node.metrics.fan_out,
+                    expected_for_role=expected_indicators,
+                    expected_squeeze=expected_squeeze,
                 )
             )
 
-    # Sort candidates by Tier priority (Tier A first, then Tier B, then Tier D, then Tier C), then by ROI descending
-    tier_order = {RefactorTier.TIER_A: 0, RefactorTier.TIER_B: 1, RefactorTier.TIER_D: 2, RefactorTier.TIER_C: 3}
-    candidates.sort(key=lambda c: (tier_order.get(c.tier, 4), -c.roi, -c.structural_squeeze))
+    baseline_report: dict[str, Any] = {}
+    if baseline is not None:
+        baseline_candidates, outcome = apply_baseline_to_candidates(candidates, baseline)
+        candidates = list(baseline_candidates)
+        baseline_report = outcome.to_report()
+        if prune_baseline:
+            write_baseline(outcome.ratcheted, resolved_baseline)
 
-    total_nodes = len([n for n in snapshot.nodes if n.id not in {".", "external"}])
+    # Rank each origin separately: source and test candidates never compete for a rank.
+    # Within an origin, Tier A first, then B, D, C, then ROI descending.
+    tier_order = {RefactorTier.TIER_A: 0, RefactorTier.TIER_B: 1, RefactorTier.TIER_D: 2, RefactorTier.TIER_C: 3}
+    origin_order = {CandidateOrigin.SOURCE.value: 0, CandidateOrigin.TEST.value: 1}
+    candidates.sort(
+        key=lambda c: (origin_order.get(c.origin, 2), tier_order.get(c.tier, 4), -c.roi, -c.structural_squeeze)
+    )
+    rank_counter: Counter[str] = Counter()
+    ranked: list[RefactoringCandidate] = []
+    for candidate in candidates:
+        rank_counter[candidate.origin] += 1
+        ranked.append(replace(candidate, rank=rank_counter[candidate.origin]))
+    candidates = ranked
+
+    total_nodes = len(
+        [
+            node
+            for node in snapshot.nodes
+            if node.id not in {".", "external"} and not (source_only and origin_by_id[node.id] is CandidateOrigin.TEST)
+        ]
+    )
     total_degraded = len(degraded_node_ids)
     clean_nodes = max(0, total_nodes - total_degraded)
     total_cost = round(sum(c.change_cost for c in candidates), 2)
@@ -404,6 +613,8 @@ def assess_repo(
         tier_counts=dict(tier_counter),
         antipattern_counts=dict(antipattern_counter),
         candidates=tuple(candidates),
+        origin_counts=dict(origin_counter),
+        baseline_report=baseline_report,
     )
 
 
@@ -412,6 +623,7 @@ def walk_fleet(
     patterns: Sequence[str] = ("fleet-*", "tool-*"),
     days: int = 30,
     config_path: Path | None = None,
+    source_only: bool = False,
 ) -> FleetAssessment:
     """Walk all matching fleet and tool repos, assessing each and compiling a fleet ledger."""
     root = projects_root.resolve()
@@ -429,7 +641,12 @@ def walk_fleet(
 
     for r_dir in repo_dirs:
         try:
-            assessment = assess_repo(r_dir, days=days, config_path=config_path)
+            assessment = assess_repo(
+                r_dir,
+                days=days,
+                config_path=config_path,
+                source_only=source_only,
+            )
             for k, count in assessment.antipattern_counts.items():
                 fleet_antipatterns[k] += count
             for t_val, count in assessment.tier_counts.items():
@@ -501,6 +718,12 @@ def write_csv_ledger(candidates: Sequence[dict[str, Any]], out_path: Path) -> No
         "node_label",
         "path",
         "kind",
+        "origin",
+        "role",
+        "coupling_kind",
+        "fan_in",
+        "fan_out",
+        "rank",
         "tier",
         "roi",
         "change_cost",
@@ -508,6 +731,9 @@ def write_csv_ledger(candidates: Sequence[dict[str, Any]], out_path: Path) -> No
         "squeeze",
         "structural_squeeze",
         "hygiene_squeeze",
+        "expected_for_role",
+        "expected_squeeze",
+        "baseline_expected",
         "findings_count",
         "antipatterns",
     ]
@@ -516,6 +742,7 @@ def write_csv_ledger(candidates: Sequence[dict[str, Any]], out_path: Path) -> No
         writer.writeheader()
         for c in candidates:
             row = dict(c)
-            row["antipatterns"] = ";".join(c.get("antipatterns", []))
+            for key in ("antipatterns", "expected_for_role", "baseline_expected"):
+                row[key] = ";".join(c.get(key, ()))
             writer.writerow(row)
     os.replace(tmp_path, out_path)

@@ -3,6 +3,10 @@
 ## Specification Map
 
 - ``build_snapshot_from_sources`` — deterministic and hermetic; the unit-tested core.
+  A file's churn is inherited by its symbols, so every node reports the churn of
+  the file that changed, not zero.
+- ``churn_counts`` — reads tracked-file touches in the window from a checkout, a
+  subdirectory (paths stay relative to it) or a workspace of checkouts (prefixed).
 - ``build_snapshot`` — reads tracked files and git churn from a real checkout.
 - ``write_snapshot`` — atomic write of the derived JSON artifact.
 """
@@ -19,9 +23,33 @@ from pathlib import Path
 from typing import Any
 
 from repo_viz.aggregate import aggregate
-from repo_viz.discovery import build_hierarchy, git_output, list_python_files, module_index
+from repo_viz.discovery import build_hierarchy, git_output, list_python_files, module_index, repository_checkouts
 from repo_viz.model import GraphSnapshot, Node
 from repo_viz.parsers.python_ast import parse_source
+
+
+def _enclosing_path(node: Node, nodes_by_id: Mapping[str, Node]) -> str | None:
+    """The file path that owns a node, walking parents for symbols."""
+    current: Node | None = node
+    seen: set[str] = set()
+    while current is not None and current.path is None and current.parent is not None and current.parent not in seen:
+        seen.add(current.parent)
+        current = nodes_by_id.get(current.parent)
+    return current.path if current is not None else None
+
+
+def _with_inherited_churn(
+    symbols: list[Node],
+    known: Mapping[str, Node],
+    churn_by_path: Mapping[str, int],
+) -> list[Node]:
+    """Copy the enclosing file's churn onto every symbol node."""
+    result: list[Node] = []
+    for symbol in symbols:
+        path = _enclosing_path(symbol, known)
+        value = churn_by_path.get(path, 0) if path is not None else 0
+        result.append(replace(symbol, metrics=replace(symbol.metrics, churn_30d=value)))
+    return result
 
 
 def build_snapshot_from_sources(
@@ -54,6 +82,8 @@ def build_snapshot_from_sources(
         )
         symbols.extend(parsed.nodes)
         edges.extend(parsed.edges)
+    known = {node.id: node for node in (*nodes, *symbols)}
+    symbols = _with_inherited_churn(symbols, known, churn_by_path)
     result = aggregate(nodes + tuple(symbols), tuple(edges))
     return GraphSnapshot(
         source_repo=repo_label,
@@ -74,10 +104,31 @@ def snapshot_counts(payload: Mapping[str, Any]) -> dict[str, int]:
     }
 
 
+def _churn_for_checkout(checkout: Path, *, days: int) -> Counter[str]:
+    """Touches per tracked Python path, relative to ``checkout``."""
+    log = git_output(checkout, "log", "--relative", f"--since={days} days ago", "--name-only", "--pretty=format:")
+    return Counter(line for line in log.splitlines() if line.endswith(".py"))
+
+
+def _is_git_work_tree(path: Path) -> bool:
+    return git_output(path, "rev-parse", "--is-inside-work-tree").strip() == "true"
+
+
 def churn_counts(repo_root: Path, *, days: int) -> dict[str, int]:
-    """Count tracked-file touches in the last ``days`` days."""
-    log = git_output(repo_root, "log", f"--since={days} days ago", "--name-only", "--pretty=format:")
-    return dict(Counter(line for line in log.splitlines() if line.endswith(".py")))
+    """Count tracked-file touches in the last ``days`` days.
+
+    A checkout (or a subdirectory of one) keeps paths relative to itself, so a
+    symbol's enclosing path matches. A workspace root sums its repository
+    checkouts and prefixes each path with the checkout name.
+    """
+    root = repo_root.resolve()
+    if _is_git_work_tree(root):
+        return dict(_churn_for_checkout(root, days=days))
+    counts: Counter[str] = Counter()
+    for checkout in repository_checkouts(root):
+        for path, value in _churn_for_checkout(checkout, days=days).items():
+            counts[f"{checkout.name}/{path}"] += value
+    return dict(counts)
 
 
 def build_snapshot(repo_root: Path, *, days: int = 30) -> GraphSnapshot:

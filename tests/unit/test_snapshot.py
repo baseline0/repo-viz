@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
+
 from repo_viz.model import SCHEMA_VERSION
-from repo_viz.snapshot import build_snapshot_from_sources
+from repo_viz.snapshot import build_snapshot, build_snapshot_from_sources, churn_counts
 
 SOURCES = {
     "pkg/core.py": "class Engine:\n    pass\n",
@@ -47,3 +50,49 @@ def test_cross_package_edge_creates_ports_and_macro_edge() -> None:
     assert any(edge.source == "pkg_b" and edge.target == "pkg_a" for edge in snapshot.edges)
     assert any(port.membrane == "pkg_a" and port.direction == "out" for port in snapshot.ports)
     assert any(port.membrane == "pkg_b" and port.direction == "out" for port in snapshot.ports)
+
+
+def test_symbols_inherit_the_enclosing_file_churn() -> None:
+    snapshot = build_snapshot_from_sources(SOURCES, churn={"pkg/api.py": 4})
+    child = next(node for node in snapshot.nodes if node.id == "pkg/api.py::Child")
+    engine = next(node for node in snapshot.nodes if node.id == "pkg/core.py::Engine")
+    assert child.metrics.churn_30d == 4
+    assert engine.metrics.churn_30d == 0
+
+
+def _commit(checkout: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=checkout, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=checkout, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "init"],
+        cwd=checkout,
+        check=True,
+    )
+
+
+def test_a_file_changed_inside_the_window_has_nonzero_churn(tmp_repo: Path) -> None:
+    counts = churn_counts(tmp_repo, days=30)
+    assert counts.get("pkg/api.py", 0) >= 1
+
+    snapshot = build_snapshot(tmp_repo, days=30)
+    file_node = next(node for node in snapshot.nodes if node.id == "pkg/api.py")
+    call = next(node for node in snapshot.nodes if node.id == "pkg/api.py::call")
+    assert file_node.metrics.churn_30d >= 1
+    assert call.metrics.churn_30d == file_node.metrics.churn_30d
+
+
+def test_churn_paths_stay_relative_to_a_subdirectory(tmp_repo: Path) -> None:
+    counts = churn_counts(tmp_repo / "pkg", days=30)
+    assert counts.get("api.py", 0) >= 1
+    assert not any(path.startswith("pkg/") for path in counts)
+
+
+def test_churn_sums_workspace_checkouts_under_their_names(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    for name in ("alpha", "beta"):
+        checkout = workspace / name
+        checkout.mkdir()
+        (checkout / "mod.py").write_text("x = 1\n", encoding="utf-8")
+        _commit(checkout)
+    assert churn_counts(workspace, days=30) == {"alpha/mod.py": 1, "beta/mod.py": 1}

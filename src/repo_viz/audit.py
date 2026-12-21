@@ -4,6 +4,8 @@
 
 - ``audit_component`` — pure function; no filesystem, network or model calls.
 - ``AuditReport`` — the versioned artifact shown in the viewer and used by dispatch.
+- ``AuditFinding.expected_for_role`` — a finding stays in the report; this flag only
+  says a role classifier considers it ordinary (never a suppression).
 """
 
 from __future__ import annotations
@@ -53,6 +55,7 @@ class AuditFinding:
     value: str | float | None
     evidence: str
     action: str
+    expected_for_role: bool = False
 
 
 @dataclass(frozen=True, slots=True)

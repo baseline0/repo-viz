@@ -1,0 +1,12 @@
+schema = "repo-viz/false-positive-baseline/1"
+
+# Per-repo false-positive baseline. An entry marks one node + antipattern as
+# expected: the finding is still reported, never suppressed. Expired entries are
+# reported and ignored; entries whose node/antipattern no longer appears are
+# stale and the ratchet drops them (`repo-viz assess --baseline-prune`).
+#
+# [[entries]]
+# node = "src/repo_viz/assessment.py::assign_tier"
+# antipattern = "coupling_hub"
+# reason = "Tier routing is deliberately branchy."
+# expires = 2027-06-30
