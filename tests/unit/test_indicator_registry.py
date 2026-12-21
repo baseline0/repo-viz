@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
-from repo_viz.indicators.registry import by_node, evaluate, resolve, results_to_dict, validate_results
-from repo_viz.indicators.spec import Arc, EvaluationContext, Indicator, IndicatorConfig, State
+import signal
+import threading
+import time
+
+import pytest
+
+from repo_viz.indicators.registry import _evaluate_one, by_node, evaluate, resolve, results_to_dict, validate_results
+from repo_viz.indicators.spec import Arc, Evaluation, EvaluationContext, Indicator, IndicatorConfig, State
 from repo_viz.model import GraphSnapshot, Metrics, Node, NodeKind
 
 COLORS = dict.fromkeys(State, "#000000")
@@ -66,3 +72,38 @@ def test_snapshot_round_trip() -> None:
     node = Node(id=".", label="r", kind=NodeKind.MEMBRANE)
     snapshot = GraphSnapshot("r", "sha", "now", (node,), (), ())
     assert GraphSnapshot.from_dict(snapshot.to_dict()).to_dict() == snapshot.to_dict()
+
+
+def _one_node_context() -> tuple[Node, EvaluationContext]:
+    node = Node(id="a.py", label="a.py", kind=NodeKind.FILE, parent=".", path="a.py")
+    return node, EvaluationContext(graph=GraphSnapshot("r", "", "", (node,), (), ()), trigger="render")
+
+
+def test_time_budget_is_enforced_on_the_main_thread() -> None:
+    node, context = _one_node_context()
+
+    def slow(_node: Node, _context: EvaluationContext) -> Evaluation:
+        time.sleep(0.2)
+        return Evaluation(State.VERIFIED)
+
+    with pytest.raises(TimeoutError):
+        _evaluate_one(slow, node, context, 0.05)
+
+
+def test_worker_thread_runs_without_a_signal_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Signals are main-thread only, so a worker runs the evaluator without an alarm."""
+    node, context = _one_node_context()
+    alarms: list[tuple[object, ...]] = []
+    monkeypatch.setattr(signal, "setitimer", lambda *args: alarms.append(args) or (0.0, 0.0))
+
+    def slow(_node: Node, _context: EvaluationContext) -> Evaluation:
+        time.sleep(0.1)
+        return Evaluation(State.VERIFIED)
+
+    seen: list[Evaluation] = []
+    worker = threading.Thread(target=lambda: seen.append(_evaluate_one(slow, node, context, 0.01)))
+    worker.start()
+    worker.join()
+
+    assert [evaluation.state for evaluation in seen] == [State.VERIFIED]
+    assert alarms == []

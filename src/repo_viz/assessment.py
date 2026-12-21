@@ -15,7 +15,11 @@
 - ``node_role`` — resolve a node's role, letting a file inherit its children's majority.
 - ``apply_baseline_to_candidates`` — mark baseline-expected antipatterns and ratchet down.
 - ``assess_repo`` — assess a repository and rank refactoring proposals by ROI and Tier,
-  separately per origin (source and test).
+  separately per origin (source and test); an optional ``ArtifactCache`` keyed by
+  commit, indicator-config digest and per-file digests reuses a previous report.
+- ``write_assessment`` / ``write_csv_ledger`` — atomic report and ledger artifacts.
+- ``compact_assessment`` / ``compact_fleet_assessment`` — summary-only and top-N
+  projections that preserve the established candidate order.
 - ``walk_fleet`` — assess all matching fleet and tool repositories.
 """
 
@@ -41,8 +45,9 @@ from repo_viz.baseline import (
     load_baseline,
     write_baseline,
 )
+from repo_viz.cache import ArtifactCache, digest_file, digest_json
 from repo_viz.constants import CONFIG_DIR
-from repo_viz.discovery import list_python_files
+from repo_viz.discovery import git_output, list_python_files
 from repo_viz.indicators.producers import collect_values
 from repo_viz.indicators.registry import evaluate
 from repo_viz.indicators.spec import EvaluationContext, load_config
@@ -345,6 +350,15 @@ class RefactoringCandidate:
         payload["tier"] = self.tier.value if isinstance(self.tier, RefactorTier) else str(self.tier)
         return payload
 
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> RefactoringCandidate:
+        """Rebuild a candidate from its JSON form, restoring enums and tuples."""
+        raw = dict(payload)
+        raw["tier"] = RefactorTier(raw["tier"])
+        for name in ("antipatterns", "suggested_actions", "expected_for_role", "baseline_expected"):
+            raw[name] = tuple(raw.get(name, ()))
+        return cls(**raw)
+
 
 @dataclass(frozen=True, slots=True)
 class RepoAssessment:
@@ -372,6 +386,29 @@ class RepoAssessment:
         payload = asdict(self)
         payload["candidates"] = [c.to_dict() for c in self.candidates]
         return payload
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> RepoAssessment:
+        """Rebuild a report from its JSON form; ``created_at`` is preserved so a cached rerun is byte-identical."""
+        return cls(
+            repo_name=str(payload["repo_name"]),
+            repo_path=str(payload["repo_path"]),
+            source_commit=str(payload["source_commit"]),
+            total_nodes=int(payload["total_nodes"]),
+            degraded_nodes=int(payload["degraded_nodes"]),
+            clean_nodes=int(payload["clean_nodes"]),
+            total_change_cost=float(payload["total_change_cost"]),
+            total_blast_radius=float(payload["total_blast_radius"]),
+            total_squeeze=float(payload["total_squeeze"]),
+            average_roi=float(payload["average_roi"]),
+            tier_counts=dict(payload["tier_counts"]),
+            antipattern_counts=dict(payload["antipattern_counts"]),
+            candidates=tuple(RefactoringCandidate.from_dict(raw) for raw in payload.get("candidates", ())),
+            origin_counts=dict(payload.get("origin_counts", {})),
+            baseline_report=dict(payload.get("baseline_report", {})),
+            created_at=str(payload.get("created_at", "")),
+            schema=str(payload.get("schema", ASSESSMENT_SCHEMA)),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -443,6 +480,44 @@ def apply_baseline_to_candidates(
     return updated, outcome
 
 
+_ASSESSMENT_CACHE_SCHEMA = "repo-viz/assessment-cache@1"
+
+
+def _file_manifest(repo: Path, files: Sequence[str]) -> dict[str, str]:
+    """Content digest of every tracked Python file, so a dirty checkout cannot reuse a stale report."""
+    return {path: digest_file(repo / path) for path in files}
+
+
+def _assessment_cache_key(
+    repo: Path,
+    files: Sequence[str],
+    *,
+    config_path: Path,
+    baseline_path: Path,
+    days: int,
+    source_only: bool,
+) -> str:
+    """Digest the report's inputs: commit, indicator config, baseline, file contents, window and scope.
+
+    The per-file manifest is part of the key, so an uncommitted edit misses instead
+    of reusing a stale report. The churn window is relative to now, so the current
+    date is included too: a report from yesterday may have seen other commits.
+    """
+    return digest_json(
+        {
+            "schema": _ASSESSMENT_CACHE_SCHEMA,
+            "repo": str(repo),
+            "commit": git_output(repo, "rev-parse", "HEAD").strip(),
+            "config": digest_file(config_path),
+            "baseline": digest_file(baseline_path) if baseline_path.is_file() else "none",
+            "files": _file_manifest(repo, files),
+            "days": days,
+            "source_only": source_only,
+            "window_end": datetime.now(UTC).date().isoformat(),
+        }
+    )
+
+
 def assess_repo(
     repo_path: Path,
     *,
@@ -451,6 +526,7 @@ def assess_repo(
     source_only: bool = False,
     baseline_path: Path | None = None,
     prune_baseline: bool = False,
+    cache: ArtifactCache | None = None,
 ) -> RepoAssessment:
     """Run full static analysis on a repository and rank refactoring proposals by ROI and Tier.
 
@@ -458,14 +534,34 @@ def assess_repo(
     1). ``source_only`` drops test-tier candidates. A per-repo baseline at
     ``config/false-positive-baseline.toml`` marks expected antipatterns and is
     ratcheted down when ``prune_baseline`` is set.
+
+    With a cache, the report is keyed by repository commit, indicator-config
+    digest, baseline digest, per-file content manifest, churn window and scope.
+    A hit returns the stored payload unchanged, so a rerun is byte-identical; a
+    baseline prune mutates state and always misses.
     """
     repo = repo_path.resolve()
     repo_name = repo.name
     resolved_config = config_path or DEFAULT_INDICATOR_CONFIG
+    resolved_baseline = baseline_path or (repo / DEFAULT_BASELINE_RELPATH)
+    files = list_python_files(repo)
+
+    cache_key: str | None = None
+    if cache is not None and not prune_baseline:
+        cache_key = _assessment_cache_key(
+            repo,
+            files,
+            config_path=resolved_config,
+            baseline_path=resolved_baseline,
+            days=days,
+            source_only=source_only,
+        )
+        entry = cache.get("assessment", cache_key)
+        if entry is not None and isinstance(entry.get("payload"), dict):
+            return RepoAssessment.from_dict(entry["payload"])
 
     snapshot = build_snapshot(repo, days=days)
-    files = list_python_files(repo)
-    values = collect_values(repo, files, days=days)
+    values = collect_values(repo, files, days=days, cache=cache)
     context = EvaluationContext(graph=snapshot, trigger="render", values=values)
     results = evaluate(load_config(resolved_config), context)
 
@@ -479,7 +575,6 @@ def assess_repo(
             child_roles[node.parent].append(base_roles[node.id])
     role_by_id = {node.id: node_role(node, child_roles.get(node.id, ())) for node in snapshot.nodes}
 
-    resolved_baseline = baseline_path or (repo / DEFAULT_BASELINE_RELPATH)
     if baseline_path is not None:
         baseline = load_baseline(baseline_path)
     elif resolved_baseline.is_file():
@@ -599,7 +694,7 @@ def assess_repo(
     total_squeeze = round(sum(c.squeeze for c in candidates), 2)
     avg_roi = round(sum(c.roi for c in candidates) / len(candidates), 2) if candidates else 0.0
 
-    return RepoAssessment(
+    assessment = RepoAssessment(
         repo_name=repo_name,
         repo_path=str(repo),
         source_commit=snapshot.source_commit,
@@ -616,6 +711,49 @@ def assess_repo(
         origin_counts=dict(origin_counter),
         baseline_report=baseline_report,
     )
+    if cache is not None and cache_key is not None:
+        cache.put("assessment", cache_key, {"payload": assessment.to_dict()})
+    return assessment
+
+
+def compact_assessment(
+    payload: Mapping[str, Any],
+    *,
+    summary_only: bool = False,
+    top: int | None = None,
+) -> dict[str, Any]:
+    """Trim a serialized assessment for compact output without reordering candidates.
+
+    ``summary_only`` drops the candidate list; ``top`` keeps the first ``top``
+    candidates of each origin because ranks restart per origin. Every other
+    field is passed through unchanged.
+    """
+    compact = dict(payload)
+    candidates = list(payload.get("candidates", ()))
+    if summary_only:
+        candidates = []
+    elif top is not None:
+        candidates = [candidate for candidate in candidates if int(candidate.get("rank", 0)) <= top]
+    compact["candidates"] = candidates
+    return compact
+
+
+def compact_fleet_assessment(
+    payload: Mapping[str, Any],
+    *,
+    summary_only: bool = False,
+    top: int | None = None,
+) -> dict[str, Any]:
+    """Trim the fleet ledger's ranked top lists; repo summaries and counters stay."""
+    compact = dict(payload)
+    for key in ("top_tier_a_candidates", "top_tier_b_candidates"):
+        items = list(payload.get(key, ()))
+        if summary_only:
+            items = []
+        elif top is not None:
+            items = items[:top]
+        compact[key] = items
+    return compact
 
 
 def walk_fleet(
@@ -624,6 +762,7 @@ def walk_fleet(
     days: int = 30,
     config_path: Path | None = None,
     source_only: bool = False,
+    cache: ArtifactCache | None = None,
 ) -> FleetAssessment:
     """Walk all matching fleet and tool repos, assessing each and compiling a fleet ledger."""
     root = projects_root.resolve()
@@ -646,6 +785,7 @@ def walk_fleet(
                 days=days,
                 config_path=config_path,
                 source_only=source_only,
+                cache=cache,
             )
             for k, count in assessment.antipattern_counts.items():
                 fleet_antipatterns[k] += count
@@ -684,8 +824,9 @@ def walk_fleet(
     tier_a = [c for c in all_candidates if c["tier"] == RefactorTier.TIER_A.value]
     tier_b = [c for c in all_candidates if c["tier"] == RefactorTier.TIER_B.value]
 
-    tier_a.sort(key=lambda c: (-c["roi"], -c["structural_squeeze"]))
-    tier_b.sort(key=lambda c: (-c["roi"], -c["structural_squeeze"]))
+    # Repo and node id break exact score ties, so the top list is stable across runs.
+    tier_a.sort(key=lambda c: (-c["roi"], -c["structural_squeeze"], c["repo"], c["node_id"]))
+    tier_b.sort(key=lambda c: (-c["roi"], -c["structural_squeeze"], c["repo"], c["node_id"]))
 
     return FleetAssessment(
         total_repos=len(repo_dirs),

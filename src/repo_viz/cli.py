@@ -8,6 +8,8 @@
 - ``check_indicators`` — validate config and resolve every evaluator target.
 - ``assess`` / ``assess_fleet`` — ROI-ranked refactoring candidates, filterable to
   source with ``--source-only``; ``assess`` can ratchet a baseline with ``--baseline-prune``.
+  ``--summary-only`` and ``--top`` compact the payload, and both commands cache
+  under the fleet state root unless ``--no-cache`` is given.
 - ``review_digests`` — emit canonical review digests for stored structural artifacts.
 - ``serve`` — block on the built viewer's static server.
 """
@@ -23,6 +25,7 @@ import typer
 
 from repo_viz.audit import audit_from_artifacts, write_report
 from repo_viz.autogen.api_expose import expose
+from repo_viz.cache import open_cache
 from repo_viz.constants import REPO_ROOT
 from repo_viz.discovery import list_python_files
 from repo_viz.indicators.producers import collect_values, coverage_from_json
@@ -287,11 +290,16 @@ def assess(
         "--baseline-prune",
         help="Rewrite the false-positive baseline with stale and expired entries removed",
     ),
+    summary_only: bool = typer.Option(False, "--summary-only", help="Omit ranked candidates from the report"),
+    top: int | None = typer.Option(None, "--top", min=1, help="Keep only the top N candidates per origin"),
+    cache_dir: str = typer.Option("", "--cache-dir", help="Assessment cache directory (default: fleet state root)"),
+    no_cache: bool = typer.Option(False, "--no-cache", help="Bypass the assessment cache"),
     json_output: bool = JsonOption,
 ) -> dict[str, Any]:
     """Assess a repository, computing Lift, Squeeze, and ROI-ranked refactoring candidates."""
-    from repo_viz.assessment import assess_repo, write_assessment
+    from repo_viz.assessment import assess_repo, compact_assessment, write_assessment
 
+    cache = open_cache(enabled=not no_cache, directory=Path(cache_dir) if cache_dir else None)
     with command_output(json_output) as out_stream:
         assessment = assess_repo(
             repo,
@@ -299,8 +307,9 @@ def assess(
             config_path=Path(config) if config else None,
             source_only=source_only,
             prune_baseline=baseline_prune,
+            cache=cache,
         )
-        payload = assessment.to_dict()
+        payload = compact_assessment(assessment.to_dict(), summary_only=summary_only, top=top)
         if out:
             write_assessment(payload, Path(out))
         out_stream.echo(
@@ -320,12 +329,17 @@ def assess_fleet(
     days: int = typer.Option(30, "--days", min=0, help="Window for git churn"),
     config: str = typer.Option("", "--config", help="Optional indicator configuration path"),
     source_only: bool = typer.Option(False, "--source-only", help="Drop test-tier candidates"),
+    summary_only: bool = typer.Option(False, "--summary-only", help="Omit ranked candidate lists from the ledger"),
+    top: int | None = typer.Option(None, "--top", min=1, help="Keep only the top N candidates per tier"),
+    cache_dir: str = typer.Option("", "--cache-dir", help="Assessment cache directory (default: fleet state root)"),
+    no_cache: bool = typer.Option(False, "--no-cache", help="Bypass the assessment cache"),
     json_output: bool = JsonOption,
 ) -> dict[str, Any]:
     """Walk all fleet and tool repositories, compiling a unified antipattern and refactoring ledger."""
-    from repo_viz.assessment import walk_fleet, write_assessment, write_csv_ledger
+    from repo_viz.assessment import compact_fleet_assessment, walk_fleet, write_assessment, write_csv_ledger
 
     pattern_list = tuple(p.strip() for p in patterns.split(",") if p.strip())
+    cache = open_cache(enabled=not no_cache, directory=Path(cache_dir) if cache_dir else None)
     with command_output(json_output) as out_stream:
         fleet_assessment = walk_fleet(
             root,
@@ -333,17 +347,18 @@ def assess_fleet(
             days=days,
             config_path=Path(config) if config else None,
             source_only=source_only,
+            cache=cache,
         )
-        payload = fleet_assessment.to_dict()
+        payload = compact_fleet_assessment(fleet_assessment.to_dict(), summary_only=summary_only, top=top)
         if out:
             write_assessment(payload, Path(out))
         if csv:
-            combined = fleet_assessment.top_tier_a_candidates + fleet_assessment.top_tier_b_candidates
+            combined = payload["top_tier_a_candidates"] + payload["top_tier_b_candidates"]
             write_csv_ledger(combined, Path(csv))
         out_stream.echo(
             f"Fleet assessment complete: {fleet_assessment.total_repos} repos, "
             f"{fleet_assessment.total_candidates} total refactoring candidates identified "
-            f"({len(fleet_assessment.top_tier_a_candidates)} Tier A, {len(fleet_assessment.top_tier_b_candidates)} Tier B)"
+            f"({len(payload['top_tier_a_candidates'])} Tier A, {len(payload['top_tier_b_candidates'])} Tier B)"
         )
         out_stream.data = payload
     return payload

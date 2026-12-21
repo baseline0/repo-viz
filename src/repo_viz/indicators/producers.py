@@ -9,6 +9,9 @@
   owning node id, not just the enclosing file.
 - ``count_exception_swallow`` / ``locate_exception_swallow`` — file aggregates
   plus one entry per owning symbol, so a handler is not stamped on its siblings.
+- ``collect_values`` — merge every producer's map for one checkout; with an
+  ``ArtifactCache`` each file's slices are keyed by its content digest and reused
+  across runs, while the repository-wide co-change map is recomputed.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 
+from repo_viz.cache import ArtifactCache, digest_bytes, digest_json
 from repo_viz.classify import EGRESS_SIGNATURES, is_ingress_decorator, is_ingress_registration
 
 _MARKER = re.compile(r"\b(TODO|FIXME|HACK|XXX|BUG)\b")
@@ -263,33 +267,64 @@ def blocking_persistence_values(repo_root: Path, rel_paths: Iterable[str]) -> tu
     return counts, locators
 
 
+_PER_FILE_VALUES_SCHEMA = "repo-viz/producer-values@1"
+
+
+def _file_value_slices(repo_root: Path, rel_path: str) -> dict[str, dict[str, float | str]]:
+    """Every per-file producer's contribution for one file.
+
+    Each producer processes paths independently, so merging these slices over all
+    files reproduces the single-pass maps exactly.
+    """
+    persistence_counts, persistence_locators = blocking_persistence_values(repo_root, [rel_path])
+    return {
+        "blocking_persistence": dict(persistence_counts),
+        "blocking_persistence_locators": dict(persistence_locators),
+        "satd": dict(satd_counts(repo_root, [rel_path])),
+        "test_smells": dict(count_test_smells(repo_root, [rel_path])),
+        "test_smell_locators": dict(locate_test_smells(repo_root, [rel_path])),
+        "exception_swallow": dict(count_exception_swallow(repo_root, [rel_path])),
+        "exception_swallow_locators": dict(locate_exception_swallow(repo_root, [rel_path])),
+    }
+
+
 def collect_values(
     repo_root: Path,
     rel_paths: Iterable[str],
     *,
     days: int = 30,
+    cache: ArtifactCache | None = None,
 ) -> dict[str, dict[str, float | str]]:
-    """Build every producer's value map for one checkout."""
+    """Build every producer's value map for one checkout.
+
+    Per-file slices are pure functions of the file's bytes, so a cache reuses them
+    on rerun; co-change depends on git history and is always recomputed.
+    """
     paths = tuple(rel_paths)
-    counts, locators = blocking_persistence_values(repo_root, paths)
-    satd_values: dict[str, float | str] = dict(satd_counts(repo_root, paths))
-    cochange_values: dict[str, float | str] = dict(cochange_from_git(repo_root, days=days))
-    persistence_counts: dict[str, float | str] = dict(counts)
-    persistence_locators: dict[str, float | str] = dict(locators)
-    test_smell_count_values: dict[str, float | str] = dict(count_test_smells(repo_root, paths))
-    test_smell_locator_values: dict[str, float | str] = dict(locate_test_smells(repo_root, paths))
-    exception_swallow_count_values: dict[str, float | str] = dict(count_exception_swallow(repo_root, paths))
-    exception_swallow_locator_values: dict[str, float | str] = dict(locate_exception_swallow(repo_root, paths))
     result: dict[str, dict[str, float | str]] = {
-        "satd": satd_values,
-        "cochange": cochange_values,
-        "blocking_persistence": persistence_counts,
-        "blocking_persistence_locators": persistence_locators,
-        "test_smells": test_smell_count_values,
-        "test_smell_locators": test_smell_locator_values,
-        "exception_swallow": exception_swallow_count_values,
-        "exception_swallow_locators": exception_swallow_locator_values,
+        "satd": {},
+        "cochange": {},
+        "blocking_persistence": {},
+        "blocking_persistence_locators": {},
+        "test_smells": {},
+        "test_smell_locators": {},
+        "exception_swallow": {},
+        "exception_swallow_locators": {},
     }
+    for rel_path in paths:
+        slices: dict[str, dict[str, float | str]] | None = None
+        key = ""
+        if cache is not None:
+            source = (repo_root / rel_path).read_bytes()
+            key = digest_json({"schema": _PER_FILE_VALUES_SCHEMA, "path": rel_path, "source": digest_bytes(source)})
+            slices = cache.get("producer-values", key)
+        if slices is None:
+            slices = _file_value_slices(repo_root, rel_path)
+            if cache is not None:
+                cache.put("producer-values", key, slices)
+        for name, values in slices.items():
+            result[name].update(values)
+    result["cochange"] = dict(cochange_from_git(repo_root, days=days))
     return result
 
 

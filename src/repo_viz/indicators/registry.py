@@ -4,6 +4,9 @@
 
 - ``resolve`` — dotted ``module:function`` lookup through importlib.
 - ``evaluate`` — run every enabled, trigger-matching indicator over every node.
+- ``_evaluate_one`` — enforce an indicator's time budget with SIGALRM on the main
+  thread; a worker thread runs without a budget because signals are main-thread
+  only, and the caller then owns the deadline.
 - ``write_results`` — atomic write of the derived indicator artifact.
 """
 
@@ -62,8 +65,14 @@ def validate_config(config: IndicatorConfig) -> dict[str, Any]:
     }
 
 
-def _evaluate_one(evaluator: Evaluator, node: Node, context: EvaluationContext, timeout: int) -> Evaluation:
-    """Evaluate one node, enforcing the configured budget on the main thread."""
+def _evaluate_one(evaluator: Evaluator, node: Node, context: EvaluationContext, timeout: float) -> Evaluation:
+    """Evaluate one node, enforcing the budget only where SIGALRM can be installed.
+
+    Signals reach the main thread only, so the alarm-based budget is enforced
+    there. A worker thread runs the evaluator without a timeout: it cannot be
+    interrupted safely, and a caller that moves ``evaluate`` off the main thread
+    owns the deadline (pinned by ``tests/unit/test_indicator_registry.py``).
+    """
     if timeout <= 0 or threading.current_thread() is not threading.main_thread():
         return evaluator(node, context)
 

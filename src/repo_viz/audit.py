@@ -6,19 +6,23 @@
 - ``AuditReport`` — the versioned artifact shown in the viewer and used by dispatch.
 - ``AuditFinding.expected_for_role`` — a finding stays in the report; this flag only
   says a role classifier considers it ordinary (never a suppression).
+- ``suggest_action`` — derive the action text from the finding's own evidence: the
+  first ``path:line code`` locator, the owning symbol, or the measured count.
+  ``ACTIONS`` remains the fallback for indicators without structured evidence.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from repo_viz.indicators.spec import IndicatorResult, State
-from repo_viz.model import GraphSnapshot
+from repo_viz.model import GraphSnapshot, Metrics
 
 AUDIT_SCHEMA = "repo-viz/audit@1"
 
@@ -43,6 +47,108 @@ ACTIONS: dict[str, str] = {
 }
 
 SEVERITY = {State.VIOLATION: "high", State.PARTIAL: "medium"}
+
+_LOCATOR = re.compile(r"(?P<path>[\w./\\-]+\.[A-Za-z0-9]+):(?P<line>\d+)(?:\s+(?P<code>[A-Za-z_][\w-]*))?")
+
+_ES_DETAILS = {
+    "ES001": "Replace the bare except",
+    "ES002": "Narrow the broad except",
+    "ES003": "Handle or re-raise instead of a no-op handler",
+    "ES004": "Replace contextlib.suppress with explicit handling",
+}
+_TS_DETAILS = {
+    "TS001": "remove the sleep or inject a clock",
+    "TS002": "replace the live network call with a stub or MockTransport",
+    "TS003": "replace the subprocess call with an injected runner",
+    "TS004": "catch the specific exception instead of a broad one",
+    "TS005": "rename the duplicate test",
+    "TS006": "assert an observable outcome instead of a smoke-only call",
+    "TS007": "assert real behavior instead of mock interactions",
+    "TS008": "replace the tautological assertion with a meaningful one",
+}
+_PERSISTENCE_DETAILS = {
+    "missing_db_timeout": "Add a connect or busy timeout",
+    "long_lived_connection": "Close the connection after the request",
+    "persistence_in_request_handler": "Move the write off the request path",
+    "sync_db_in_async_handler": "Use the async driver or a worker thread",
+    "unbounded_db_retry": "Bound the retry loop with a deadline",
+}
+
+
+def _first_locator(evidence: str) -> tuple[str, int, str]:
+    """First ``path:line [code]`` in evidence, or empty fields when there is none."""
+    match = _LOCATOR.search(evidence)
+    if match is None:
+        return "", 0, ""
+    return match.group("path"), int(match.group("line")), match.group("code") or ""
+
+
+def suggest_action(
+    indicator_id: str,
+    *,
+    value: str | float | None = None,
+    evidence: str = "",
+    node_label: str,
+    path: str | None = None,
+    metrics: Metrics | None = None,
+) -> str:
+    """Name the actual locator, symbol or count the finding came from."""
+    target = path or node_label
+    locator_path, line, code = _first_locator(evidence)
+    where = f"{locator_path}:{line}" if locator_path else ""
+
+    if indicator_id == "exception_swallow" and where:
+        detail = _ES_DETAILS.get(code, "Narrow the caught exception or re-raise")
+        rule = f" ({code})" if code else ""
+        return f"{detail}{rule} at {where}."
+    if indicator_id == "blocking_persistence" and where:
+        detail = _PERSISTENCE_DETAILS.get(code, "Bound the persistence call")
+        return f"{detail} at {where} and shorten the connection's lifetime."
+    if indicator_id == "test_smells" and where:
+        detail = _TS_DETAILS.get(code, "remove the smell")
+        return f"Fix {code or 'the smell'} at {where}: {detail}."
+    if indicator_id == "complexity":
+        return f"Split {node_label} around its largest decision point ({value} complexity, {target})."
+    if indicator_id == "sentinel":
+        if value == "smell":
+            return f"Extract cohesive helpers from {node_label} ({target})."
+        if value == "global_state":
+            return f"Inject the module-level state {node_label} reads as a parameter ({target})."
+        if value == "uninjected_dependency":
+            return f"Pass {node_label}'s dependencies through its constructor ({target})."
+        if value == "duplicate":
+            return f"Collapse the duplicated structure in {node_label} ({target})."
+        if value == "tight_coupling":
+            return f"Break {node_label}'s tight coupling behind an interface ({target})."
+    if indicator_id == "coupling" and metrics is not None:
+        return (
+            f"Introduce an interface around {node_label}: "
+            f"fan-in {metrics.fan_in}, fan-out {metrics.fan_out} ({target})."
+        )
+    if indicator_id == "boundary":
+        if value == "cycle":
+            return f"Break the import cycle through {node_label} ({target})."
+        if value == "private_import":
+            return f"Replace the private import in {node_label} with a public interface ({target})."
+    if indicator_id == "security":
+        return f"Review {value or 'ingress and egress'} handling in {node_label} ({target})."
+    if indicator_id == "churn":
+        return f"Stabilise {target} before changing it again ({value} touches in 30 days)."
+    if indicator_id == "satd":
+        return f"Resolve the TODO/FIXME marker in {target} ({value} marker(s))."
+    if indicator_id == "coverage":
+        return f"Add tests for {target} (coverage {value})."
+    if indicator_id == "cochange":
+        return f"Look for the shared abstraction behind {target}'s co-changes ({value} coupled edits)."
+    if indicator_id == "hotspot":
+        return f"Prioritise {node_label} for refactoring (hotspot {value}, {target})."
+    if indicator_id == "cognitive_friction":
+        return f"Flatten nested control flow in {node_label} ({value} friction, {target})."
+    if indicator_id == "arch_drift":
+        return f"Cut cross-boundary edges from {node_label} ({value} interactions)."
+    if indicator_id == "hygiene":
+        return f"Annotate {node_label} ({target})."
+    return ACTIONS.get(indicator_id, "Investigate this indicator.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,7 +205,14 @@ def audit_component(
             severity=SEVERITY.get(result.state, "low"),
             value=result.value,
             evidence=result.evidence,
-            action=ACTIONS.get(result.indicator_id, "Investigate this indicator."),
+            action=suggest_action(
+                result.indicator_id,
+                value=result.value,
+                evidence=result.evidence,
+                node_label=node.label,
+                path=node.path,
+                metrics=node.metrics,
+            ),
         )
         for result in results
         if result.node_id == node_id and result.state in SEVERITY

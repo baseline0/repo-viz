@@ -98,3 +98,37 @@ def test_shared_context_preserves_trigger_changes_and_producer_values() -> None:
     assert context.coverage == {"pkg/a.py": 0.5}
     with pytest.raises(ValueError, match="trigger"):
         context_from_snapshot(_graph(), trigger="nightly")
+
+
+def test_actions_name_the_locator_symbol_and_measured_coupling() -> None:
+    graph = _graph()
+    results = (
+        IndicatorResult(
+            "exception_swallow",
+            "pkg/a.py",
+            "render",
+            State.VIOLATION,
+            2,
+            "pkg/a.py:95 ES002; pkg/a.py:120 ES003",
+            "now",
+        ),
+        IndicatorResult("complexity", "pkg/a.py", "render", State.VIOLATION, 16, "complexity 16 > 15", "now"),
+        IndicatorResult("coupling", "pkg/a.py", "render", State.PARTIAL, 20, "elevated coupling", "now"),
+        IndicatorResult("sentinel", "pkg/a.py", "render", State.VIOLATION, "smell", "structural antipattern", "now"),
+    )
+    report = audit_component(graph, results, "pkg/a.py")
+    actions = {finding.indicator_id: finding.action for finding in report.findings}
+
+    assert "pkg/a.py:95" in actions["exception_swallow"]
+    assert "ES002" in actions["exception_swallow"]
+    assert "a.py" in actions["complexity"]
+    assert "16" in actions["complexity"]
+    assert "fan-in 0" in actions["coupling"]
+    assert actions["sentinel"].startswith("Extract cohesive helpers from")
+
+
+def test_action_for_an_unknown_indicator_stays_generic() -> None:
+    graph = _graph()
+    results = (IndicatorResult("mystery", "pkg/a.py", "render", State.PARTIAL, 1, "no locator", "now"),)
+    report = audit_component(graph, results, "pkg/a.py")
+    assert report.findings[0].action == "Investigate this indicator."

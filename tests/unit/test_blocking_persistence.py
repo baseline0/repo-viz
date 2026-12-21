@@ -236,7 +236,9 @@ def test_emission_path_maps_a_violation_to_an_antipattern_without_creating_work(
     assert finding.severity == "high"
     assert "2026-11-28" in finding.evidence
     assert "pkg/api.py:5 persistence_in_request_handler" in finding.evidence
-    assert finding.action == "Bound the persistence wait and shorten the connection's lifetime."
+    assert (
+        finding.action == "Move the write off the request path at pkg/api.py:5 and shorten the connection's lifetime."
+    )
     assert Antipattern.BLOCKING_PERSISTENCE in detect_antipatterns(node, report.findings)
 
 

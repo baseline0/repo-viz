@@ -9,6 +9,7 @@ from datetime import date
 from pathlib import Path
 
 from repo_viz.assessment import (
+    DEFAULT_INDICATOR_CONFIG,
     Antipattern,
     CouplingKind,
     RefactoringCandidate,
@@ -19,6 +20,8 @@ from repo_viz.assessment import (
     assign_tier,
     candidate_origin,
     classify_coupling,
+    compact_assessment,
+    compact_fleet_assessment,
     compute_blast_radius,
     compute_change_cost,
     compute_roi,
@@ -32,6 +35,9 @@ from repo_viz.assessment import (
 )
 from repo_viz.audit import AuditFinding
 from repo_viz.baseline import BaselineEntry, FalsePositiveBaseline, load_baseline, write_baseline
+from repo_viz.cache import ArtifactCache
+from repo_viz.discovery import list_python_files
+from repo_viz.indicators.producers import collect_values
 from repo_viz.indicators.spec import State
 from repo_viz.model import Metrics, Node, NodeKind
 from repo_viz.roles import NodeRole
@@ -434,3 +440,122 @@ def test_assess_reads_and_prunes_the_per_repo_baseline(tmp_path: Path) -> None:
     assert [entry.key for entry in load_baseline(baseline_path).entries] == [(target.node_id, target.antipatterns[0])]
     kept = next(candidate for candidate in second.candidates if candidate.node_id == target.node_id)
     assert kept.baseline_expected == (target.antipatterns[0],)
+
+
+def _committed_repo_with(tmp_path: Path, files: dict[str, str]) -> Path:
+    """A git checkout with one commit, so HEAD names the content the cache keys on."""
+    repo = _repo_with(tmp_path, files)
+    subprocess.run(
+        ["git", "-c", "user.email=test@example.com", "-c", "user.name=test", "commit", "-qm", "init"],
+        cwd=repo,
+        check=True,
+    )
+    return repo
+
+
+def test_assessment_cache_returns_a_byte_identical_report(tmp_path: Path) -> None:
+    repo = _committed_repo_with(
+        tmp_path,
+        {
+            "pkg/core.py": "def busy(a, b):\n    total = 0\n    for item in range(a):\n        if item % 2:\n            total += item\n        else:\n            total += b\n    return total\n",
+            "tests/test_core.py": "def test_busy():\n    assert 3 == 3\n",
+        },
+    )
+    cache = ArtifactCache(tmp_path / "cache")
+
+    first = assess_repo(repo, cache=cache)
+    assert cache.stats().get("assessment", 0) == 0
+    second = assess_repo(repo, cache=cache)
+    assert cache.stats()["assessment"] == 1
+    assert second.to_dict() == first.to_dict()
+
+    first_path = tmp_path / "first.json"
+    second_path = tmp_path / "second.json"
+    write_assessment(first.to_dict(), first_path)
+    write_assessment(second.to_dict(), second_path)
+    assert first_path.read_bytes() == second_path.read_bytes()
+
+
+def test_assessment_cache_is_invalidated_by_file_content_and_config(tmp_path: Path) -> None:
+    repo = _committed_repo_with(tmp_path, {"pkg/core.py": "def f():\n    return 1\n"})
+    cache = ArtifactCache(tmp_path / "cache")
+    assess_repo(repo, cache=cache)
+    hits = cache.stats().get("assessment", 0)
+
+    # Same commit, different working-tree content: the per-file manifest rejects the entry.
+    (repo / "pkg/core.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    assess_repo(repo, cache=cache)
+    assert cache.stats().get("assessment", 0) == hits
+
+    # Same files, different indicator config digest: a different key.
+    custom_config = tmp_path / "custom.toml"
+    custom_config.write_text(
+        DEFAULT_INDICATOR_CONFIG.read_text(encoding="utf-8").replace("timeout_seconds = 5", "timeout_seconds = 6", 1),
+        encoding="utf-8",
+    )
+    assess_repo(repo, config_path=custom_config, cache=cache)
+    assert cache.stats().get("assessment", 0) == hits
+
+
+def test_collect_values_reuses_per_file_slices(tmp_path: Path) -> None:
+    repo = _committed_repo_with(
+        tmp_path,
+        {
+            "pkg/one.py": "def one():\n    # TODO: tidy\n    return 1\n",
+            "pkg/two.py": "def two():\n    return 2\n",
+        },
+    )
+    files = list_python_files(repo)
+    cache = ArtifactCache(tmp_path / "cache")
+
+    first = collect_values(repo, files, cache=cache)
+    assert cache.hits == 0
+    second = collect_values(repo, files, cache=cache)
+    assert second == first
+    assert cache.hits == len(files)
+
+    (repo / "pkg/two.py").write_text("def two():\n    return 3\n", encoding="utf-8")
+    third = collect_values(repo, files, cache=cache)
+    assert third["satd"] == first["satd"]
+    assert cache.hits == len(files) + len(files) - 1
+
+
+def test_compact_assessment_filters_without_reordering() -> None:
+    payload = {
+        "repo_name": "demo",
+        "candidates": [
+            {"node_id": "src/a.py", "origin": "source", "rank": 1},
+            {"node_id": "src/b.py", "origin": "source", "rank": 2},
+            {"node_id": "tests/test_a.py", "origin": "test", "rank": 1},
+            {"node_id": "tests/test_b.py", "origin": "test", "rank": 2},
+        ],
+    }
+    summary = compact_assessment(payload, summary_only=True)
+    assert summary["candidates"] == []
+    assert summary["repo_name"] == "demo"
+
+    top_one = compact_assessment(payload, top=1)
+    assert [candidate["node_id"] for candidate in top_one["candidates"]] == [
+        "src/a.py",
+        "tests/test_a.py",
+    ]
+    assert [candidate["node_id"] for candidate in top_one["candidates"]] == [
+        candidate["node_id"] for candidate in payload["candidates"] if candidate["rank"] <= 1
+    ]
+
+
+def test_compact_fleet_assessment_trims_each_tier_list() -> None:
+    payload = {
+        "top_tier_a_candidates": [{"node_id": f"a{i}"} for i in range(3)],
+        "top_tier_b_candidates": [{"node_id": f"b{i}"} for i in range(3)],
+        "repo_summaries": [{"repo": "r"}],
+    }
+    top_two = compact_fleet_assessment(payload, top=2)
+    assert [item["node_id"] for item in top_two["top_tier_a_candidates"]] == ["a0", "a1"]
+    assert [item["node_id"] for item in top_two["top_tier_b_candidates"]] == ["b0", "b1"]
+    assert top_two["repo_summaries"] == [{"repo": "r"}]
+
+    summary = compact_fleet_assessment(payload, summary_only=True)
+    assert summary["top_tier_a_candidates"] == []
+    assert summary["top_tier_b_candidates"] == []
+    assert summary["repo_summaries"] == [{"repo": "r"}]
