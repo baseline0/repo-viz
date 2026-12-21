@@ -102,11 +102,12 @@ test-fast:
 # ============================================================================
 # Recipes for import validation, code ownership, repository boundaries.
 
-# Lint import boundaries; --with supplies import-linter (not a project dependency).
+# Lint import boundaries; import-linter is a dev dependency, so run it from the locked environment.
+# Config is passed positionally: --config is deprecated since import-linter 2.17.
 [group("audit")]
 check-imports:
     @echo "🔗 Checking import boundaries..."
-    uv run --with import-linter import-linter lint --config .importlinter
+    uv run import-linter lint .importlinter
 
 [group("audit")]
 check-boundaries:
