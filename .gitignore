@@ -6,3 +6,6 @@ node_modules/
 frontend/dist/
 src/repo_viz/static/
 *.tsbuildinfo
+.env
+.env.*
+!.env.example
