@@ -8,13 +8,21 @@
   list; ``match`` cases, guards and ``try*`` blocks follow ``if`` and ``try``.
 - ``loc`` — physical lines occupied by an AST node.
 - ``fan_counts`` — in/out degree per node from the leaf edge set.
+- ``ShapeKind`` / ``ShapeIndex`` — the same-repo shape vocabulary: a class that is
+  a data record, a port or an exception is not a collaborator to construct.
+- ``classify_class_shape`` / ``build_shape_index`` / ``shape_index_from_source``
+  — declaration evidence (dataclass, Pydantic, Enum, TypedDict, NamedTuple,
+  Protocol, exception bases) plus stdlib/common model suffixes for names declared
+  outside the scanned sources.
 """
 
 from __future__ import annotations
 
 import ast
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from enum import StrEnum
 from itertools import chain
 
 from repo_viz.model import Edge, Node
@@ -153,6 +161,266 @@ def is_untyped(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     # `self` and `cls` are conventionally unannotated; skip them.
     args = [a for a in args if a.arg not in {"self", "cls"}]
     return any(argument.annotation is None for argument in args) or function.returns is None
+
+
+class ShapeKind(StrEnum):
+    """What a class name denotes for construction evidence.
+
+    ``DATA`` is a record-shaped model, ``EXCEPTION`` an error type and ``PORT`` an
+    interface (Protocol/ABC). None of the three is a collaborator to instantiate.
+    """
+
+    NONE = "none"
+    DATA = "data"
+    EXCEPTION = "exception"
+    PORT = "port"
+
+
+SHAPE_PRECEDENCE: dict[ShapeKind, int] = {
+    ShapeKind.NONE: 0,
+    ShapeKind.DATA: 1,
+    ShapeKind.EXCEPTION: 2,
+    ShapeKind.PORT: 3,
+}
+
+_DATA_DECORATORS = frozenset(
+    {
+        "dataclass",
+        "define",
+        "frozen",
+        "mutable",
+        "attrs.define",
+        "attrs.frozen",
+        "attr.s",
+        "pydantic.dataclasses.dataclass",
+    }
+)
+_DATA_BASES = (
+    "BaseModel",
+    "BaseSettings",
+    "RootModel",
+    "TypedDict",
+    "NamedTuple",
+    "Enum",
+    "IntEnum",
+    "StrEnum",
+    "Flag",
+    "IntFlag",
+    "Struct",
+)
+_PORT_BASES = frozenset({"Protocol", "ABC", "ABCMeta"})
+_EXCEPTION_BASES = frozenset({"Exception", "BaseException", "Warning"})
+_EXCEPTION_SUFFIXES = ("Error", "Exception", "Warning")
+_MODEL_SUFFIXES = (
+    "Arc",
+    "Args",
+    "Attempt",
+    "Batch",
+    "Budget",
+    "Checkpoint",
+    "Chunk",
+    "Claim",
+    "Config",
+    "Configuration",
+    "DTO",
+    "Data",
+    "Decision",
+    "Descriptor",
+    "Details",
+    "Digest",
+    "Dto",
+    "Edge",
+    "Envelope",
+    "Entry",
+    "Enum",
+    "Event",
+    "Identity",
+    "Info",
+    "Intent",
+    "Item",
+    "Kind",
+    "Kwargs",
+    "Lease",
+    "Manifest",
+    "Message",
+    "Metadata",
+    "Metrics",
+    "Model",
+    "Node",
+    "Notification",
+    "Options",
+    "Outcome",
+    "Page",
+    "Params",
+    "Parameters",
+    "Payload",
+    "Plan",
+    "Port",
+    "Preferences",
+    "Probe",
+    "Profile",
+    "Receipt",
+    "Record",
+    "Report",
+    "Request",
+    "Response",
+    "Result",
+    "Results",
+    "Row",
+    "Schema",
+    "Settings",
+    "Snapshot",
+    "Spec",
+    "State",
+    "Stats",
+    "Status",
+    "Summary",
+    "Track",
+    "Type",
+    "Visitor",
+)
+_SHAPE_FACTORIES = frozenset({"TypedDict", "NamedTuple", "namedtuple", "Enum", "IntEnum", "StrEnum", "Flag", "IntFlag"})
+
+
+def _terminal_name(expr: ast.expr) -> str | None:
+    """Return the last component of a Name/Attribute expression."""
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    if isinstance(expr, ast.Call):
+        return _terminal_name(expr.func)
+    return None
+
+
+def _dotted_name(expr: ast.expr) -> str:
+    """Render a Name/Attribute chain without evaluating it."""
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        prefix = _dotted_name(expr.value)
+        return f"{prefix}.{expr.attr}" if prefix else expr.attr
+    if isinstance(expr, ast.Call):
+        return _dotted_name(expr.func)
+    return ""
+
+
+def _is_fields_only_class(node: ast.ClassDef) -> bool:
+    """True when a class body declares fields and no behaviour beyond ``__post_init__``."""
+    has_fields = False
+    for statement in node.body:
+        if isinstance(statement, ast.AnnAssign):
+            has_fields = True
+            continue
+        if isinstance(statement, (ast.Assign, ast.Pass)):
+            continue
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant):
+            continue
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name == "__post_init__":
+            continue
+        return False
+    return has_fields
+
+
+def classify_class_shape(node: ast.ClassDef) -> ShapeKind:
+    """Classify one class declaration as data, exception, port or none."""
+    bases = {_terminal_name(base) or "" for base in node.bases}
+    decorators = {_dotted_name(decorator) for decorator in node.decorator_list}
+    if (
+        bases & _EXCEPTION_BASES
+        or any(base.endswith(_EXCEPTION_SUFFIXES) for base in bases)
+        or node.name.endswith(_EXCEPTION_SUFFIXES)
+    ):
+        return ShapeKind.EXCEPTION
+    if bases & _PORT_BASES:
+        return ShapeKind.PORT
+    if any(decorator in _DATA_DECORATORS or decorator.endswith(".dataclass") for decorator in decorators):
+        return ShapeKind.DATA
+    if any(base.endswith(_DATA_BASES) for base in bases):
+        return ShapeKind.DATA
+    if _is_fields_only_class(node):
+        return ShapeKind.DATA
+    return ShapeKind.NONE
+
+
+def _suffix_shape(name: str) -> ShapeKind:
+    """Fallback for names with no declaration in the scanned sources."""
+    if name.endswith(_EXCEPTION_SUFFIXES):
+        return ShapeKind.EXCEPTION
+    if name.endswith(_MODEL_SUFFIXES):
+        return ShapeKind.DATA
+    return ShapeKind.NONE
+
+
+@dataclass(frozen=True, slots=True)
+class ShapeIndex:
+    """Declared class shapes plus a suffix fallback for names declared elsewhere."""
+
+    declared: Mapping[str, ShapeKind] = field(default_factory=dict)
+
+    def kind(self, name: str) -> ShapeKind:
+        """Shape kind for ``name``: the declaration wins, suffixes fill the gap."""
+        declared = self.declared.get(name)
+        return declared if declared is not None else _suffix_shape(name)
+
+    def is_shape(self, name: str) -> bool:
+        """True when ``name`` denotes data, an exception or a port."""
+        return self.kind(name) is not ShapeKind.NONE
+
+    def merged(self, other: ShapeIndex | None) -> ShapeIndex:
+        """Combine two indexes; the stronger classification wins for a shared name."""
+        if other is None:
+            return self
+        declared = dict(self.declared)
+        for name, kind in other.declared.items():
+            if SHAPE_PRECEDENCE[kind] > SHAPE_PRECEDENCE[declared.get(name, ShapeKind.NONE)]:
+                declared[name] = kind
+        return ShapeIndex(declared)
+
+
+EMPTY_SHAPE_INDEX = ShapeIndex()
+
+
+def _remember(declared: dict[str, ShapeKind], name: str, kind: ShapeKind) -> None:
+    """Record a declaration; a behavioural class overrides only its own suffix guess."""
+    current = declared.get(name)
+    if kind is ShapeKind.NONE:
+        if current is None and _suffix_shape(name) is not ShapeKind.NONE:
+            declared[name] = kind
+    elif current is None or SHAPE_PRECEDENCE[kind] > SHAPE_PRECEDENCE[current]:
+        declared[name] = kind
+
+
+def build_shape_index(sources: Mapping[str, str] | Iterable[str]) -> ShapeIndex:
+    """Index every class declaration that is a data shape, exception or port.
+
+    ``sources`` is either a mapping of module id to source text or an iterable of
+    source texts. Unparseable sources contribute nothing; the index never raises.
+    """
+    texts = sources.values() if isinstance(sources, Mapping) else sources
+    declared: dict[str, ShapeKind] = {}
+    for source in texts:
+        try:
+            tree = ast.parse(source)
+        except (SyntaxError, ValueError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                _remember(declared, node.name, classify_class_shape(node))
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
+                factory = _terminal_name(node.value.func)
+                if factory not in _SHAPE_FACTORIES:
+                    continue
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        _remember(declared, target.id, ShapeKind.DATA)
+    return ShapeIndex(declared)
+
+
+def shape_index_from_source(source: str) -> ShapeIndex:
+    """Index the shapes declared in one module's source text."""
+    return build_shape_index([source])
 
 
 def with_fan(nodes: tuple[Node, ...], edges: Iterable[Edge]) -> tuple[Node, ...]:

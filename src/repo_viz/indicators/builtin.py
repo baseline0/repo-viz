@@ -10,7 +10,9 @@ higher is better, a value at or below the low/high break-even takes the worse st
 - ``coupling`` — fan-in plus fan-out; the optional ``public_symbols`` /
   ``private_symbols`` producer distinguishes an ordinary import from a reach
   into another module's internals (private imports set a partial floor).
-- ``hygiene`` / ``sentinel`` — typing and structural-smell evaluators.
+- ``hygiene`` / ``sentinel`` — typing and structural-smell evaluators. ``sentinel``
+  treats DI tags as symbol-owned: a file or membrane never inherits them, and a
+  class the repo-wide shape index calls data, an exception or a port is exempt.
 - ``coverage`` — optional evaluator; returns ``na`` unless coverage data is supplied.
 - ``_node_path`` / ``_produced`` — resolve a symbol to its enclosing file for
   producers that report file-wide aggregates.
@@ -22,6 +24,7 @@ from __future__ import annotations
 
 from repo_viz.indicators.producers import _is_test_file as _is_test_path
 from repo_viz.indicators.spec import Evaluation, EvaluationContext, State
+from repo_viz.metrics import ShapeKind
 from repo_viz.model import EdgeKind, Node, NodeKind
 
 _COMPLEXITY_PARTIAL = 10
@@ -154,16 +157,29 @@ def hygiene(node: Node, _context: EvaluationContext) -> Evaluation:
     return Evaluation(State.NA, None, "no typing evidence")
 
 
-def sentinel(node: Node, _context: EvaluationContext) -> Evaluation:
-    if "god_class" in node.tags or "dead_code" in node.tags:
+_SYMBOL_OWNED_TAGS = frozenset({"uninjected_dependency", "tight_coupling"})
+_SHAPE_EXEMPT = frozenset({ShapeKind.DATA.value, ShapeKind.EXCEPTION.value, ShapeKind.PORT.value})
+
+
+def sentinel(node: Node, context: EvaluationContext) -> Evaluation:
+    """Structural smells; inherited DI tags are not evidence on an enclosing file."""
+    tags = node.tags
+    if node.kind is not NodeKind.SYMBOL:
+        # rollup_status copies descendant tags upward for the status strip; a file
+        # must not be reported as owning a class's dependency smell.
+        tags = tags - _SYMBOL_OWNED_TAGS
+    shapes = context.values.get("shape_index", {})
+    if shapes.get(node.label) in _SHAPE_EXEMPT:
+        tags = tags - _SYMBOL_OWNED_TAGS
+    if "god_class" in tags or "dead_code" in tags:
         return Evaluation(State.VIOLATION, "smell", "structural antipattern detected")
-    if "global_state" in node.tags:
+    if "global_state" in tags:
         return Evaluation(State.VIOLATION, "global_state", "coupling to mutable global/module-level state")
-    if "uninjected_dependency" in node.tags:
+    if "uninjected_dependency" in tags:
         return Evaluation(State.VIOLATION, "uninjected_dependency", "tight coupling / lacks injectable dependencies")
-    if "duplicate" in node.tags:
+    if "duplicate" in tags:
         return Evaluation(State.PARTIAL, "duplicate", "duplicate structure detected")
-    if "tight_coupling" in node.tags:
+    if "tight_coupling" in tags:
         return Evaluation(State.PARTIAL, "tight_coupling", "tight coupling detected")
     if node.kind.value == "symbol":
         return Evaluation(State.VERIFIED, None, "no structural smell")

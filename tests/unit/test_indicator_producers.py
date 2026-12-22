@@ -82,6 +82,19 @@ def test_symbols_inherit_file_churn_for_hotspot() -> None:
     assert hotspot(symbol, context).state is State.VIOLATION
 
 
+def test_shape_index_merges_across_files_with_precedence(tmp_path: Path) -> None:
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "a.py").write_text("class Widget(BaseModel):\n    name: str\n", encoding="utf-8")
+    (package / "b.py").write_text(
+        "from typing import Protocol\n\nclass Widget(Protocol):\n    ...\n\nclass Report:\n    value: int\n",
+        encoding="utf-8",
+    )
+    values = collect_values(tmp_path, ["pkg/a.py", "pkg/b.py"])
+    assert values["shape_index"]["Widget"] == "port"
+    assert values["shape_index"]["Report"] == "data"
+
+
 def test_single_debt_marker_is_a_partial_signal() -> None:
     node = Node(
         id="pkg/file.py",

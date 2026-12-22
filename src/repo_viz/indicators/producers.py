@@ -13,6 +13,9 @@
   symbol names split into public and private (a leading underscore is private),
   exposed as ``public_symbols`` / ``private_symbols`` so coupling can tell an
   ordinary public import from a reach into another module's internals.
+- ``shape_index_from_source`` / ``shape_index_slice`` — the same-repo shape index:
+  class name to data/exception/port classification, merged across every file so the
+  sentinel can tell a constructed collaborator from a constructed record.
 - ``collect_values`` — merge every producer's map for one checkout; with an
   ``ArtifactCache`` each file's slices are keyed by its content digest and reused
   across runs, while the repository-wide co-change map is recomputed.
@@ -32,6 +35,7 @@ from pathlib import Path
 
 from repo_viz.cache import ArtifactCache, digest_bytes, digest_json
 from repo_viz.classify import EGRESS_SIGNATURES, is_ingress_decorator, is_ingress_registration
+from repo_viz.metrics import SHAPE_PRECEDENCE, ShapeKind, build_shape_index
 
 _MARKER = re.compile(r"\b(TODO|FIXME|HACK|XXX|BUG)\b")
 _DB_PREFIXES = EGRESS_SIGNATURES["db"]
@@ -271,7 +275,7 @@ def blocking_persistence_values(repo_root: Path, rel_paths: Iterable[str]) -> tu
     return counts, locators
 
 
-_PER_FILE_VALUES_SCHEMA = "repo-viz/producer-values@2"
+_PER_FILE_VALUES_SCHEMA = "repo-viz/producer-values@3"
 
 
 def symbol_visibility_from_source(source: str) -> tuple[int, int]:
@@ -319,6 +323,27 @@ def symbol_visibility_counts(repo_root: Path, rel_paths: Iterable[str]) -> dict[
     return result
 
 
+def shape_index_from_source(source: str) -> dict[str, float | str]:
+    """Classify every shape declared in one source: class name to kind value."""
+    index = build_shape_index([source])
+    return {name: kind.value for name, kind in index.declared.items()}
+
+
+def shape_index_slice(repo_root: Path, rel_path: str) -> dict[str, float | str]:
+    """One file's contribution to the same-repo shape index."""
+    source = (repo_root / rel_path).read_text(encoding="utf-8", errors="ignore")
+    return shape_index_from_source(source)
+
+
+def merge_shape_index(target: dict[str, float | str], incoming: dict[str, float | str]) -> None:
+    """Merge one file's shapes into the repo index; the stronger kind wins."""
+    for name, kind in incoming.items():
+        current = ShapeKind(str(target.get(name, ShapeKind.NONE.value)))
+        candidate = ShapeKind(str(kind))
+        if SHAPE_PRECEDENCE[candidate] > SHAPE_PRECEDENCE[current]:
+            target[name] = candidate.value
+
+
 def _file_value_slices(repo_root: Path, rel_path: str) -> dict[str, dict[str, float | str]]:
     """Every per-file producer's contribution for one file.
 
@@ -334,6 +359,7 @@ def _file_value_slices(repo_root: Path, rel_path: str) -> dict[str, dict[str, fl
         "test_smell_locators": dict(locate_test_smells(repo_root, [rel_path])),
         "exception_swallow": dict(count_exception_swallow(repo_root, [rel_path])),
         "exception_swallow_locators": dict(locate_exception_swallow(repo_root, [rel_path])),
+        "shape_index": shape_index_slice(repo_root, rel_path),
         **symbol_visibility_counts(repo_root, [rel_path]),
     }
 
@@ -362,6 +388,7 @@ def collect_values(
         "exception_swallow_locators": {},
         "public_symbols": {},
         "private_symbols": {},
+        "shape_index": {},
     }
     for rel_path in paths:
         slices: dict[str, dict[str, float | str]] | None = None
@@ -375,7 +402,10 @@ def collect_values(
             if cache is not None:
                 cache.put("producer-values", key, slices)
         for name, values in slices.items():
-            result[name].update(values)
+            if name == "shape_index":
+                merge_shape_index(result["shape_index"], values)
+            else:
+                result[name].update(values)
     result["cochange"] = dict(cochange_from_git(repo_root, days=days))
     return result
 

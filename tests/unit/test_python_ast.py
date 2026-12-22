@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from repo_viz.metrics import build_shape_index
 from repo_viz.model import EdgeKind, NodeKind
 from repo_viz.parsers.python_ast import EXTERNAL_ID, parse_source, resolve_from
 
@@ -177,3 +178,167 @@ def handle(raw: str):
     parsed = parse_source(source, module_id="handler.py")
     function = next(node for node in parsed.nodes if node.id == "handler.py::handle")
     assert "uninjected_dependency" not in function.tags
+
+
+def _symbol(parsed, node_id: str):
+    return next(node for node in parsed.nodes if node.id == node_id)
+
+
+def test_dataclass_construction_is_not_a_collaborator() -> None:
+    source = """\
+from dataclasses import dataclass
+
+@dataclass
+class Report:
+    name: str
+
+def render() -> Report:
+    return Report(name="x")
+"""
+    parsed = parse_source(source, module_id="report.py")
+    function = _symbol(parsed, "report.py::render")
+    assert "uninjected_dependency" not in function.tags
+    assert "tight_coupling" not in function.tags
+
+
+def test_enum_and_typed_dict_constructions_are_not_collaborators() -> None:
+    source = """\
+from enum import StrEnum
+from typing import TypedDict
+
+class Reply(StrEnum):
+    OK = "ok"
+
+class Payload(TypedDict):
+    value: int
+
+def reply() -> str:
+    payload: Payload = {"value": 1}
+    return Reply("ok")
+"""
+    parsed = parse_source(source, module_id="reply.py")
+    function = _symbol(parsed, "reply.py::reply")
+    assert "uninjected_dependency" not in function.tags
+
+
+def test_exception_construction_is_not_a_collaborator() -> None:
+    source = """\
+class WorkItemError(Exception):
+    pass
+
+def fail() -> None:
+    raise WorkItemError("boom")
+"""
+    parsed = parse_source(source, module_id="errors.py")
+    function = _symbol(parsed, "errors.py::fail")
+    assert "uninjected_dependency" not in function.tags
+    assert "tight_coupling" not in function.tags
+
+
+def test_repo_wide_shape_index_suppresses_cross_module_models() -> None:
+    index = build_shape_index(
+        {"models.py": "from pydantic import BaseModel\n\nclass Customer(BaseModel):\n    name: str\n"}
+    )
+    source = """\
+from models import Customer
+
+def build() -> object:
+    return Customer(name="x")
+"""
+    unresolved = parse_source(source, module_id="view.py")
+    resolved = parse_source(source, module_id="view.py", shape_index=index)
+    assert "uninjected_dependency" in _symbol(unresolved, "view.py::build").tags
+    assert "uninjected_dependency" not in _symbol(resolved, "view.py::build").tags
+
+
+def test_any_annotation_no_longer_counts_as_injection() -> None:
+    source = """\
+from typing import Any
+
+def handle(work_item: Any):
+    store = OrderRepository()
+    return store.save(work_item)
+"""
+    parsed = parse_source(source, module_id="handler.py")
+    function = _symbol(parsed, "handler.py::handle")
+    assert "uninjected_dependency" in function.tags
+
+
+def test_shape_annotation_no_longer_counts_as_injection() -> None:
+    source = """\
+from dataclasses import dataclass
+
+@dataclass
+class Widget:
+    name: str
+
+def handle(widget: Widget):
+    store = OrderRepository()
+    return store.save(widget)
+"""
+    parsed = parse_source(source, module_id="handler.py")
+    function = _symbol(parsed, "handler.py::handle")
+    assert "uninjected_dependency" in function.tags
+
+
+def test_port_annotation_still_counts_as_injection() -> None:
+    source = """\
+from typing import Protocol
+
+class Store(Protocol):
+    def save(self, value: str) -> None: ...
+
+def handle(store: Store):
+    repo = OrderRepository()
+    store.save(repo)
+"""
+    parsed = parse_source(source, module_id="handler.py")
+    function = _symbol(parsed, "handler.py::handle")
+    assert "uninjected_dependency" not in function.tags
+
+
+def test_stored_io_attribute_yields_tight_coupling_without_the_di_verdict() -> None:
+    source = """\
+class LedgerReader:
+    def __init__(self, ledger: Path | None = None) -> None:
+        self.ledger = ledger or ledger_path("state")
+
+    def read(self) -> str:
+        return load(self.ledger)
+"""
+    parsed = parse_source(source, module_id="ledger.py")
+    cls = _symbol(parsed, "ledger.py::LedgerReader")
+    assert "tight_coupling" in cls.tags
+    assert "uninjected_dependency" not in cls.tags
+
+
+def test_lazy_external_collaborator_still_fires() -> None:
+    source = """\
+class Encoder:
+    def __init__(self) -> None:
+        self._model = None
+
+    def _load(self):
+        from sentence_transformers import SentenceTransformer
+
+        model = SentenceTransformer("all-MiniLM")
+        self._model = model
+        return model
+"""
+    parsed = parse_source(source, module_id="encoder.py")
+    cls = _symbol(parsed, "encoder.py::Encoder")
+    loader = _symbol(parsed, "encoder.py::Encoder::_load")
+    assert "uninjected_dependency" in cls.tags
+    assert "uninjected_dependency" in loader.tags
+
+
+def test_test_modules_do_not_emit_di_tags() -> None:
+    source = """\
+def test_store():
+    store = WorkItemStore()
+    assert store
+"""
+    parsed = parse_source(source, module_id="tests/unit/test_store.py")
+    function = _symbol(parsed, "tests/unit/test_store.py::test_store")
+    assert "uninjected_dependency" not in function.tags
+    assert "tight_coupling" not in function.tags

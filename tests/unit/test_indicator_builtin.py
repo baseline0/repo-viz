@@ -61,6 +61,35 @@ def test_hygiene_and_sentinel_distinguish_absence_from_pass() -> None:
     assert sentinel(_node(), _context()).state is State.NA
 
 
+def test_sentinel_does_not_charge_inherited_di_tags_to_a_file() -> None:
+    file_node = _node(tags=frozenset({"uninjected_dependency", "tight_coupling"}))
+    assert sentinel(file_node, _context()).state is State.NA
+    symbol = _node(
+        id="pkg/file.py::Service",
+        label="Service",
+        kind=NodeKind.SYMBOL,
+        parent="pkg/file.py",
+        lod_rank=4,
+        path=None,
+        tags=frozenset({"uninjected_dependency"}),
+    )
+    assert sentinel(symbol, _context()).state is State.VIOLATION
+
+
+def test_sentinel_exempts_repo_shape_classes() -> None:
+    symbol = _node(
+        id="pkg/file.py::Report",
+        label="Report",
+        kind=NodeKind.SYMBOL,
+        parent="pkg/file.py",
+        lod_rank=4,
+        path=None,
+        tags=frozenset({"uninjected_dependency"}),
+    )
+    context = _context(values={"shape_index": {"Report": "data"}})
+    assert sentinel(symbol, context).state is State.VERIFIED
+
+
 def test_coverage_is_na_without_data() -> None:
     assert coverage(_node(), _context()).state is State.NA
     assert coverage(_node(), _context(coverage={"pkg/file.py": 0.9})).state is State.VERIFIED
