@@ -3,6 +3,15 @@
 ## Specification Map
 
 - ``module_dotted`` — repo-relative path to importable dotted module name.
+- ``checkout_of`` — checkout name owning a workspace-relative path, or the empty
+  string for a plain repository; a top-level directory that is not a checkout is
+  never mistaken for one.
+- ``module_identity`` — checkout-relative dotted module name and containing package
+  parts for a path. Module identity is per checkout (``alpha/pkg/core.py`` is
+  ``pkg.core``) while node ids stay workspace-relative.
+- ``module_index`` — checkout to dotted module name to file node id. The index is
+  per checkout, so the same package name in two checkouts stays two entries and an
+  import can never cross-bind between them.
 - ``build_hierarchy`` — root, directory membranes and file cells from tracked paths;
   rejects paths that are not repository-relative instead of building an empty node.
 - ``list_python_files`` — tracked ``*.py`` files, ignoring whatever git ignores.
@@ -11,6 +20,8 @@
   checkouts with no Python files; with nothing to contribute it raises
   ``NotARepositoryError`` naming the root.
 - ``repository_checkouts`` — immediate child directories that are repository checkouts.
+- ``checkout_names`` — the checkout names of a workspace root, empty for a single
+  repository, so callers can scope module identity without re-deciding the layout.
 - ``NotARepositoryError`` — clear diagnostic for a target that is neither a
   repository nor a workspace of repository checkouts.
 """
@@ -18,7 +29,7 @@
 from __future__ import annotations
 
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from pathlib import Path
 
 from repo_viz.model import ROOT_ID, Node, NodeKind
@@ -87,11 +98,41 @@ def build_hierarchy(rel_paths: Iterable[str], repo_label: str = "repo") -> tuple
     return tuple(nodes[node_id] for node_id in sorted(nodes))
 
 
-def module_index(nodes: Iterable[Node]) -> dict[str, str]:
-    """Map dotted module names to file node ids for import resolution."""
-    return {
-        module_dotted(str(node.path)): node.id for node in nodes if node.kind is NodeKind.FILE and node.path is not None
-    }
+def checkout_of(rel_path: str, checkouts: Collection[str] = ()) -> str:
+    """Return the checkout owning a workspace-relative path, or '' for a plain repository."""
+    head, separator, _ = rel_path.replace("\\", "/").partition("/")
+    return head if separator and head in checkouts else ""
+
+
+def module_identity(rel_path: str, checkouts: Collection[str] = ()) -> tuple[str, tuple[str, ...]]:
+    """Return a path's checkout-relative dotted module name and containing package parts.
+
+    ``rel_path`` is repository- or workspace-relative. When its first segment names
+    a checkout, that segment is dropped: ``alpha/pkg/core.py`` is module ``pkg.core``
+    of package ``pkg`` inside ``alpha``. Node ids are unaffected and stay
+    workspace-relative.
+    """
+    path = rel_path.replace("\\", "/")
+    checkout = checkout_of(path, checkouts)
+    relative = path[len(checkout) + 1 :] if checkout else path
+    return module_dotted(relative), tuple(relative.split("/")[:-1])
+
+
+def module_index(nodes: Iterable[Node], checkouts: Collection[str] = ()) -> dict[str, dict[str, str]]:
+    """Map checkout to dotted module name to file node id for import resolution.
+
+    The index is per checkout so an import written inside one checkout can never
+    bind to a same-named package in another. A plain repository has a single entry
+    under the empty checkout name.
+    """
+    index: dict[str, dict[str, str]] = {}
+    for node in nodes:
+        if node.kind is not NodeKind.FILE or node.path is None:
+            continue
+        path = str(node.path)
+        module, _ = module_identity(path, checkouts)
+        index.setdefault(checkout_of(path, checkouts), {}).setdefault(module, node.id)
+    return index
 
 
 def _git_python_files(repo_root: Path) -> tuple[str, ...] | None:
@@ -122,6 +163,18 @@ def _filesystem_python_files(repo_root: Path) -> tuple[str, ...]:
 def repository_checkouts(root: Path) -> tuple[Path, ...]:
     """Immediate child directories that are repository checkouts; symlinks are followed."""
     return tuple(entry for entry in sorted(root.iterdir()) if entry.is_dir() and (entry / ".git").exists())
+
+
+def checkout_names(repo_root: Path) -> tuple[str, ...]:
+    """Return a workspace root's checkout names, or () when the root is one repository.
+
+    Mirrors :func:`list_python_files`: a root git can enumerate is a single
+    repository, while a root that is not itself a repository is a workspace of
+    checkouts.
+    """
+    if not repo_root.is_dir() or _git_python_files(repo_root) is not None:
+        return ()
+    return tuple(checkout.name for checkout in repository_checkouts(repo_root))
 
 
 def list_python_files(repo_root: Path) -> tuple[str, ...]:

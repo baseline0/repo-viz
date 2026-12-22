@@ -6,10 +6,17 @@
   A file's churn is inherited by its symbols, so every node reports the churn of
   the file that changed, not zero. It parses twice: the first pass indexes dotted
   symbol names, the second resolves calls on imported names to the defining symbol.
-- ``_symbol_index`` — fully dotted Python name to symbol node id, repo-wide.
+  ``checkouts`` names a workspace root's checkouts: module and symbol identity are
+  then resolved per checkout, while node ids and churn paths stay workspace-relative.
+- ``_symbol_index`` — per checkout, fully dotted Python name to symbol node id.
+- ``source_identity`` — HEAD for a checkout; a workspace root that is not itself a
+  repository reports its checkouts as sorted ``name@sha`` pairs, comma-joined (a
+  checkout with no commit is ``name@unborn``), so ``source_commit`` is non-empty
+  and deterministic for a workspace.
 - ``churn_counts`` — reads tracked-file touches in the window from a checkout, a
   subdirectory (paths stay relative to it) or a workspace of checkouts (prefixed).
-- ``build_snapshot`` — reads tracked files and git churn from a real checkout.
+- ``build_snapshot`` — reads tracked files and git churn from a real checkout or
+  workspace root, and records the workspace's checkout scoping and source identity.
 - ``write_snapshot`` — atomic write of the derived JSON artifact.
 """
 
@@ -18,7 +25,7 @@ from __future__ import annotations
 import json
 import os
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,9 +34,11 @@ from typing import Any
 from repo_viz.aggregate import aggregate
 from repo_viz.discovery import (
     build_hierarchy,
+    checkout_names,
+    checkout_of,
     git_output,
     list_python_files,
-    module_dotted,
+    module_identity,
     module_index,
     repository_checkouts,
 )
@@ -61,17 +70,22 @@ def _with_inherited_churn(
     return result
 
 
-def _symbol_index(parsed: Mapping[str, ParseResult]) -> dict[str, str]:
-    """Map fully dotted Python names to symbol node ids across the repository."""
-    index: dict[str, str] = {}
+def _symbol_index(parsed: Mapping[str, ParseResult], checkouts: Collection[str] = ()) -> dict[str, dict[str, str]]:
+    """Map checkout to fully dotted Python names to symbol node ids.
+
+    Identity is checkout-relative and scoped per checkout, so a symbol in one
+    checkout is never reachable from a same-named module in another.
+    """
+    index: dict[str, dict[str, str]] = {}
     for path in sorted(parsed):
-        module = module_dotted(path)
+        module, _ = module_identity(path, checkouts)
+        per_checkout = index.setdefault(checkout_of(path, checkouts), {})
         prefix = f"{path}::"
         for node in parsed[path].nodes:
             if node.kind is not NodeKind.SYMBOL or not node.id.startswith(prefix):
                 continue
             chain = [part.split("@", 1)[0] for part in node.id[len(prefix) :].split("::")]
-            index.setdefault(f"{module}.{'.'.join(chain)}", node.id)
+            per_checkout.setdefault(f"{module}.{'.'.join(chain)}", node.id)
     return index
 
 
@@ -82,10 +96,17 @@ def build_snapshot_from_sources(
     source_commit: str = "",
     analyzed_at: str = "1970-01-01T00:00:00+00:00",
     churn: Mapping[str, int] | None = None,
+    checkouts: Collection[str] = (),
 ) -> GraphSnapshot:
-    """Build a snapshot from in-memory sources, with no filesystem or git access."""
+    """Build a snapshot from in-memory sources, with no filesystem or git access.
+
+    ``checkouts`` names the workspace checkouts a source path may be prefixed with.
+    Module and symbol identity then resolve inside each checkout separately; node
+    ids stay the workspace-relative source keys. Without it the sources are one
+    repository and the empty checkout name holds the only index.
+    """
     hierarchy = build_hierarchy(sources.keys(), repo_label)
-    modules = module_index(hierarchy)
+    modules = module_index(hierarchy, checkouts)
     churn_by_path = dict(churn or {})
     nodes = tuple(
         replace(node, metrics=replace(node.metrics, churn_30d=churn_by_path.get(str(node.path), 0)))
@@ -95,24 +116,25 @@ def build_snapshot_from_sources(
     )
     symbols: list[Node] = []
     edges = []
-    package_parts = {path: tuple(path.split("/")[:-1]) for path in sources}
+    owners = {path: checkout_of(path, checkouts) for path in sources}
+    package_parts = {path: module_identity(path, checkouts)[1] for path in sources}
     first_pass = {
         path: parse_source(
             sources[path],
             module_id=path,
             package_parts=package_parts[path],
-            known_modules=modules,
+            known_modules=modules.get(owners[path], {}),
         )
         for path in sorted(sources)
     }
-    symbol_index = _symbol_index(first_pass)
+    symbol_index = _symbol_index(first_pass, checkouts)
     for path in sorted(sources):
         parsed = parse_source(
             sources[path],
             module_id=path,
             package_parts=package_parts[path],
-            known_modules=modules,
-            known_symbols=symbol_index,
+            known_modules=modules.get(owners[path], {}),
+            known_symbols=symbol_index.get(owners[path], {}),
         )
         symbols.extend(parsed.nodes)
         edges.extend(parsed.edges)
@@ -165,16 +187,37 @@ def churn_counts(repo_root: Path, *, days: int) -> dict[str, int]:
     return dict(counts)
 
 
+def source_identity(repo_root: Path) -> str:
+    """Return a deterministic identity for the analyzed sources.
+
+    A checkout reports its HEAD commit. A workspace root is not itself a
+    repository, so it reports its checkouts as sorted ``name@sha`` pairs,
+    comma-joined; a checkout with no commit yet contributes ``name@unborn``.
+    The value is stable while the checkouts are unchanged and never empty when
+    there is a checkout to read.
+    """
+    root = repo_root.resolve()
+    head = git_output(root, "rev-parse", "HEAD").strip()
+    if head:
+        return head
+    pairs = (
+        f"{checkout.name}@{git_output(checkout, 'rev-parse', 'HEAD').strip() or 'unborn'}"
+        for checkout in repository_checkouts(root)
+    )
+    return ",".join(sorted(pairs))
+
+
 def build_snapshot(repo_root: Path, *, days: int = 30) -> GraphSnapshot:
-    """Read a checkout and build its snapshot."""
+    """Read a checkout or workspace root and build its snapshot."""
     paths = list_python_files(repo_root)
     sources = {path: (repo_root / path).read_text(encoding="utf-8", errors="ignore") for path in paths}
     return build_snapshot_from_sources(
         sources,
         repo_label=repo_root.name,
-        source_commit=git_output(repo_root, "rev-parse", "HEAD").strip(),
+        source_commit=source_identity(repo_root),
         analyzed_at=datetime.now(UTC).isoformat(),
         churn=churn_counts(repo_root, days=days),
+        checkouts=checkout_names(repo_root),
     )
 
 

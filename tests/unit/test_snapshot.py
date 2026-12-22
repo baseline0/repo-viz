@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from repo_viz.model import SCHEMA_VERSION, EdgeKind
+from repo_viz.model import SCHEMA_VERSION, Edge, EdgeKind
 from repo_viz.snapshot import build_snapshot, build_snapshot_from_sources, churn_counts
 
 SOURCES = {
@@ -168,3 +168,97 @@ def test_attribute_call_on_imported_module_resolves_to_symbol() -> None:
     snapshot = build_snapshot_from_sources(sources)
     call = next(edge for edge in snapshot.edges if edge.kind is EdgeKind.CALL)
     assert (call.source, call.target) == ("pkg/api.py::call", "pkg/other.py::thing")
+
+
+def _workspace_checkout(root: Path, files: dict[str, str]) -> Path:
+    """Create a committed checkout under ``root`` holding ``files``."""
+    for name, text in files.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    _commit(root)
+    return root
+
+
+def _two_checkout_workspace(tmp_path: Path) -> Path:
+    """A workspace with the same ``pkg`` package in two checkouts, each importing itself."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    for name in ("alpha", "beta"):
+        _workspace_checkout(
+            workspace / name,
+            {
+                "pkg/core.py": "def helper() -> int:\n    return 1\n",
+                "pkg/app.py": "from pkg.core import helper\n\ndef run() -> int:\n    return helper()\n",
+            },
+        )
+    return workspace
+
+
+def _head(checkout: Path) -> str:
+    result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=checkout, capture_output=True, text=True, check=True)
+    return result.stdout.strip()
+
+
+def test_workspace_checkouts_resolve_imports_inside_themselves(tmp_path: Path) -> None:
+    snapshot = build_snapshot(_two_checkout_workspace(tmp_path))
+    imports = {(edge.source, edge.target) for edge in snapshot.edges if edge.kind is EdgeKind.IMPORT}
+    assert imports == {
+        ("alpha/pkg/app.py", "alpha/pkg/core.py"),
+        ("beta/pkg/app.py", "beta/pkg/core.py"),
+    }
+    calls = {(edge.source, edge.target) for edge in snapshot.edges if edge.kind is EdgeKind.CALL}
+    assert calls == {
+        ("alpha/pkg/app.py::run", "alpha/pkg/core.py::helper"),
+        ("beta/pkg/app.py::run", "beta/pkg/core.py::helper"),
+    }
+
+
+def test_a_checkout_inside_a_workspace_matches_assessing_it_alone(tmp_path: Path) -> None:
+    workspace = _two_checkout_workspace(tmp_path)
+    together = build_snapshot(workspace)
+    alone = build_snapshot(workspace / "alpha")
+
+    def normalized(edges: tuple[Edge, ...], prefix: str) -> set[tuple[EdgeKind, str, str]]:
+        return {
+            (edge.kind, edge.source.removeprefix(prefix), edge.target.removeprefix(prefix))
+            for edge in edges
+            if edge.source.startswith(prefix) and edge.target.startswith(prefix)
+        }
+
+    assert normalized(together.edges, "alpha/") == normalized(alone.edges, "")
+
+
+def test_cross_checkout_imports_never_bind_to_the_other_checkout(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _workspace_checkout(
+        workspace / "alpha",
+        {
+            "pkg/app.py": "from beta.pkg.core import helper\n\ndef run() -> int:\n    return helper()\n",
+        },
+    )
+    _workspace_checkout(
+        workspace / "beta",
+        {"pkg/core.py": "def helper() -> int:\n    return 1\n"},
+    )
+    snapshot = build_snapshot(workspace)
+    assert not [edge for edge in snapshot.edges if edge.source.startswith("alpha/") and edge.target.startswith("beta/")]
+    # The unresolved import leaves no alpha import or call edge at all.
+    assert not [
+        edge
+        for edge in snapshot.edges
+        if edge.source.startswith("alpha/") and edge.kind in {EdgeKind.IMPORT, EdgeKind.CALL}
+    ]
+
+
+def test_workspace_source_commit_is_sorted_checkout_heads_and_stable(tmp_path: Path) -> None:
+    workspace = _two_checkout_workspace(tmp_path)
+    first = build_snapshot(workspace)
+    second = build_snapshot(workspace)
+
+    assert first.source_commit
+    assert first.source_commit == second.source_commit
+    assert first.source_commit == ",".join(f"{name}@{_head(workspace / name)}" for name in ("alpha", "beta"))
+    # A single checkout still reports its HEAD unchanged.
+    assert build_snapshot(workspace / "alpha").source_commit == _head(workspace / "alpha")

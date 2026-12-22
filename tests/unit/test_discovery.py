@@ -8,7 +8,14 @@ from pathlib import Path
 import pytest
 
 from repo_viz.assessment import assess_repo
-from repo_viz.discovery import NotARepositoryError, build_hierarchy, list_python_files
+from repo_viz.discovery import (
+    NotARepositoryError,
+    build_hierarchy,
+    checkout_of,
+    list_python_files,
+    module_identity,
+    module_index,
+)
 from repo_viz.snapshot import build_snapshot
 
 
@@ -74,3 +81,23 @@ def test_non_repository_root_reports_a_clear_diagnostic(tmp_path: Path) -> None:
 def test_hierarchy_rejects_absolute_paths_instead_of_empty_nodes() -> None:
     with pytest.raises(ValueError, match="repository-relative"):
         build_hierarchy(["/tmp/loose.py"])
+
+
+def test_module_identity_strips_only_a_known_checkout_prefix() -> None:
+    checkouts = ("alpha", "beta")
+    assert checkout_of("alpha/pkg/core.py", checkouts) == "alpha"
+    assert checkout_of("pkg/core.py", checkouts) == ""
+    assert module_identity("alpha/pkg/core.py", checkouts) == ("pkg.core", ("pkg",))
+    assert module_identity("pkg/core.py", checkouts) == ("pkg.core", ("pkg",))
+    # A top-level directory that is not a checkout stays part of the module name.
+    assert module_identity("vendor/pkg/core.py", checkouts) == ("vendor.pkg.core", ("vendor", "pkg"))
+
+
+def test_module_index_is_per_checkout() -> None:
+    nodes = build_hierarchy(["alpha/pkg/core.py", "beta/pkg/core.py"])
+    assert module_index(nodes, ("alpha", "beta")) == {
+        "alpha": {"pkg.core": "alpha/pkg/core.py"},
+        "beta": {"pkg.core": "beta/pkg/core.py"},
+    }
+    # Without checkout scoping the sources are one repository: unchanged behavior.
+    assert module_index(nodes) == {"": {"alpha.pkg.core": "alpha/pkg/core.py", "beta.pkg.core": "beta/pkg/core.py"}}
