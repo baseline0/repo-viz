@@ -4,10 +4,12 @@
 
 - ``build_snapshot_from_sources`` — deterministic and hermetic; the unit-tested core.
   A file's churn is inherited by its symbols, so every node reports the churn of
-  the file that changed, not zero. It parses twice: the first pass indexes dotted
-  symbol names, the second resolves calls on imported names to the defining symbol.
-  ``checkouts`` names a workspace root's checkouts: module and symbol identity are
-  then resolved per checkout, while node ids and churn paths stay workspace-relative.
+  the file that changed, not zero. It parses each file once: collection visits the
+  module and then calls resolve against the per-checkout symbol index, so an
+  imported name lands on its defining symbol. ``checkouts`` names a workspace
+  root's checkouts: module and symbol identity are then resolved per checkout,
+  one checkout at a time so peak memory follows the largest checkout, while node
+  ids and churn paths stay workspace-relative.
 - ``_symbol_index`` — per checkout, fully dotted Python name to symbol node id.
 - ``source_identity`` — HEAD for a checkout; a workspace root that is not itself a
   repository reports its checkouts as sorted ``name@sha`` pairs, comma-joined (a
@@ -43,7 +45,7 @@ from repo_viz.discovery import (
     repository_checkouts,
 )
 from repo_viz.model import GraphSnapshot, Node, NodeKind
-from repo_viz.parsers.python_ast import ParseResult, parse_source
+from repo_viz.parsers.python_ast import ParseResult, collect_source, resolve_source
 
 
 def _enclosing_path(node: Node, nodes_by_id: Mapping[str, Node]) -> str | None:
@@ -70,18 +72,20 @@ def _with_inherited_churn(
     return result
 
 
-def _symbol_index(parsed: Mapping[str, ParseResult], checkouts: Collection[str] = ()) -> dict[str, dict[str, str]]:
+def _symbol_index(
+    nodes_by_path: Mapping[str, tuple[Node, ...]], checkouts: Collection[str] = ()
+) -> dict[str, dict[str, str]]:
     """Map checkout to fully dotted Python names to symbol node ids.
 
     Identity is checkout-relative and scoped per checkout, so a symbol in one
     checkout is never reachable from a same-named module in another.
     """
     index: dict[str, dict[str, str]] = {}
-    for path in sorted(parsed):
+    for path in sorted(nodes_by_path):
         module, _ = module_identity(path, checkouts)
         per_checkout = index.setdefault(checkout_of(path, checkouts), {})
         prefix = f"{path}::"
-        for node in parsed[path].nodes:
+        for node in nodes_by_path[path]:
             if node.kind is not NodeKind.SYMBOL or not node.id.startswith(prefix):
                 continue
             chain = [part.split("@", 1)[0] for part in node.id[len(prefix) :].split("::")]
@@ -118,24 +122,31 @@ def build_snapshot_from_sources(
     edges = []
     owners = {path: checkout_of(path, checkouts) for path in sources}
     package_parts = {path: module_identity(path, checkouts)[1] for path in sources}
-    first_pass = {
-        path: parse_source(
-            sources[path],
-            module_id=path,
-            package_parts=package_parts[path],
-            known_modules=modules.get(owners[path], {}),
-        )
-        for path in sorted(sources)
-    }
-    symbol_index = _symbol_index(first_pass, checkouts)
+    # Resolve one checkout at a time: each checkout's symbol index is independent,
+    # so only its own collectors must be alive together and a workspace never holds
+    # every file's parse state at once.
+    paths_by_owner: dict[str, list[str]] = {}
     for path in sorted(sources):
-        parsed = parse_source(
-            sources[path],
-            module_id=path,
-            package_parts=package_parts[path],
-            known_modules=modules.get(owners[path], {}),
-            known_symbols=symbol_index.get(owners[path], {}),
-        )
+        paths_by_owner.setdefault(owners[path], []).append(path)
+    parsed_by_path: dict[str, ParseResult] = {}
+    for owner in sorted(paths_by_owner):
+        paths = paths_by_owner[owner]
+        collected = {
+            path: collect_source(
+                sources[path],
+                module_id=path,
+                package_parts=package_parts[path],
+                known_modules=modules.get(owner, {}),
+            )
+            for path in paths
+        }
+        checkout_nodes = {path: module.nodes for path, module in collected.items()}
+        symbol_index = _symbol_index(checkout_nodes, checkouts).get(owner, {})
+        symbol_ids = frozenset(symbol_index.values())
+        for path in paths:
+            parsed_by_path[path] = resolve_source(collected.pop(path), symbol_index, symbol_ids)
+    for path in sorted(sources):
+        parsed = parsed_by_path.pop(path)
         symbols.extend(parsed.nodes)
         edges.extend(parsed.edges)
     known = {node.id: node for node in (*nodes, *symbols)}

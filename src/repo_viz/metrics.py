@@ -10,10 +10,11 @@
 - ``fan_counts`` — in/out degree per node from the leaf edge set.
 - ``ShapeKind`` / ``ShapeIndex`` — the same-repo shape vocabulary: a class that is
   a data record, a port or an exception is not a collaborator to construct.
-- ``classify_class_shape`` / ``build_shape_index`` / ``shape_index_from_source``
-  — declaration evidence (dataclass, Pydantic, Enum, TypedDict, NamedTuple,
-  Protocol, exception bases) plus stdlib/common model suffixes for names declared
-  outside the scanned sources.
+- ``classify_class_shape`` / ``build_shape_index`` / ``shape_index_from_tree`` /
+  ``shape_index_from_source`` — declaration evidence (dataclass, Pydantic, Enum,
+  TypedDict, NamedTuple, Protocol, exception bases) plus stdlib/common model
+  suffixes for names declared outside the scanned sources; the tree variant lets
+  a caller that already parsed a module index its shapes without parsing again.
 """
 
 from __future__ import annotations
@@ -391,6 +392,28 @@ def _remember(declared: dict[str, ShapeKind], name: str, kind: ShapeKind) -> Non
         declared[name] = kind
 
 
+def _index_tree(declared: dict[str, ShapeKind], tree: ast.AST) -> None:
+    """Record every shape declaration in one parsed tree."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            _remember(declared, node.name, classify_class_shape(node))
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
+            factory = _terminal_name(node.value.func)
+            if factory not in _SHAPE_FACTORIES:
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    _remember(declared, target.id, ShapeKind.DATA)
+
+
+def shape_index_from_tree(tree: ast.AST) -> ShapeIndex:
+    """Index the shapes declared in one already parsed tree."""
+    declared: dict[str, ShapeKind] = {}
+    _index_tree(declared, tree)
+    return ShapeIndex(declared)
+
+
 def build_shape_index(sources: Mapping[str, str] | Iterable[str]) -> ShapeIndex:
     """Index every class declaration that is a data shape, exception or port.
 
@@ -404,17 +427,7 @@ def build_shape_index(sources: Mapping[str, str] | Iterable[str]) -> ShapeIndex:
             tree = ast.parse(source)
         except (SyntaxError, ValueError):
             continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
-                _remember(declared, node.name, classify_class_shape(node))
-            elif isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
-                factory = _terminal_name(node.value.func)
-                if factory not in _SHAPE_FACTORIES:
-                    continue
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for target in targets:
-                    if isinstance(target, ast.Name):
-                        _remember(declared, target.id, ShapeKind.DATA)
+        _index_tree(declared, tree)
     return ShapeIndex(declared)
 
 

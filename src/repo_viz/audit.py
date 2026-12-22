@@ -2,7 +2,9 @@
 
 ## Specification Map
 
-- ``audit_component`` — pure function; no filesystem, network or model calls.
+- ``audit_component`` — pure function; no filesystem, network or model calls. It
+  accepts the flat result tuple or a per-node index, so auditing many nodes never
+  rescans every result.
 - ``AuditReport`` — the versioned artifact shown in the viewer and used by dispatch.
 - ``AuditFinding.expected_for_role`` — a finding stays in the report; this flag only
   says a role classifier considers it ordinary (never a suppression).
@@ -16,13 +18,14 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from repo_viz.indicators.spec import IndicatorResult, State
-from repo_viz.model import GraphSnapshot, Metrics
+from repo_viz.model import GraphSnapshot, Metrics, Node
 
 AUDIT_SCHEMA = "repo-viz/audit@1"
 
@@ -191,13 +194,26 @@ class AuditReport:
 
 def audit_component(
     snapshot: GraphSnapshot,
-    results: tuple[IndicatorResult, ...],
+    results: tuple[IndicatorResult, ...] | Mapping[str, tuple[IndicatorResult, ...]],
     node_id: str,
+    *,
+    node: Node | None = None,
 ) -> AuditReport:
-    """Build an audit for one node from already-computed evidence."""
-    node = next((item for item in snapshot.nodes if item.id == node_id), None)
+    """Build an audit for one node from already-computed evidence.
+
+    ``results`` is the flat result tuple or a per-node index (``registry.by_node``);
+    an index turns each audit into a lookup instead of a scan over every result.
+    ``node`` skips the snapshot lookup when the caller already holds the node.
+    """
+    if node is None:
+        node = next((item for item in snapshot.nodes if item.id == node_id), None)
     if node is None:
         raise ValueError(f"unknown node: {node_id}")
+    owned: Iterable[IndicatorResult]
+    if isinstance(results, Mapping):
+        owned = results.get(node_id, ())
+    else:
+        owned = (result for result in results if result.node_id == node_id)
     findings = tuple(
         AuditFinding(
             indicator_id=result.indicator_id,
@@ -214,8 +230,8 @@ def audit_component(
                 metrics=node.metrics,
             ),
         )
-        for result in results
-        if result.node_id == node_id and result.state in SEVERITY
+        for result in owned
+        if result.state in SEVERITY
     )
     actions = tuple(dict.fromkeys(finding.action for finding in findings))
     return AuditReport(

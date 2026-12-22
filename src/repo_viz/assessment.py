@@ -29,7 +29,8 @@
 - ``apply_baseline_to_candidates`` — mark baseline-expected antipatterns and ratchet down.
 - ``assess_repo`` — assess a repository and rank refactoring proposals by ROI and Tier,
   separately per origin (source and test); symbols are the default scope and
-  ``include_files`` adds file and membrane containers; an optional
+  ``include_files`` adds file and membrane containers; indicator results are indexed
+  by node once, so each component audit is a lookup rather than a rescan. An optional
   ``ArtifactCache`` keyed by commit, indicator-config digest and per-file digests
   reuses a previous report.
 - ``write_assessment`` / ``write_csv_ledger`` — atomic report and ledger artifacts.
@@ -43,6 +44,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -64,7 +66,7 @@ from repo_viz.cache import ArtifactCache, digest_file, digest_json
 from repo_viz.constants import CONFIG_DIR
 from repo_viz.discovery import git_output, list_python_files
 from repo_viz.indicators.producers import collect_values
-from repo_viz.indicators.registry import evaluate
+from repo_viz.indicators.registry import by_node, evaluate
 from repo_viz.indicators.spec import EvaluationContext, IndicatorConfig, IndicatorResult, State, load_config
 from repo_viz.model import GraphSnapshot, Metrics, Node, NodeKind
 from repo_viz.roles import NodeRole, is_expected_for_role, role_from_tags
@@ -245,6 +247,13 @@ def roi_percentile(value: float, population: Sequence[float]) -> float:
         return 100.0
     at_or_below = sum(1 for item in population if item <= value)
     return round(100.0 * at_or_below / len(population), 2)
+
+
+def _roi_percentile_sorted(value: float, population: Sequence[float]) -> float:
+    """Same rank for an already sorted population, in logarithmic time."""
+    if not population:
+        return 100.0
+    return round(100.0 * bisect_right(population, value) / len(population), 2)
 
 
 def compute_squeeze_breakdown(
@@ -775,6 +784,7 @@ def assess_repo(
     path_by_id = {node.id: _resolve_path(node, nodes_by_id) for node in snapshot.nodes}
     context = EvaluationContext(graph=snapshot, trigger="render", values=values)
     results = _owned_results(load_config(resolved_config), context, nodes_by_id, path_by_id)
+    results_by_node = by_node(results)
 
     origin_by_id = {node.id: candidate_origin(path_by_id[node.id]) for node in snapshot.nodes}
     base_roles = {node.id: role_from_tags(node.tags) for node in snapshot.nodes}
@@ -810,7 +820,7 @@ def assess_repo(
             continue
 
         role = role_by_id[node.id]
-        report: AuditReport = audit_component(snapshot, results, node.id)
+        report: AuditReport = audit_component(snapshot, results_by_node, node.id, node=node)
         findings = tuple(
             replace(finding, expected_for_role=is_expected_for_role(role, finding.indicator_id))
             for finding in report.findings
@@ -874,6 +884,9 @@ def assess_repo(
     roi_population: dict[str, list[float]] = defaultdict(list)
     for candidate in candidates:
         roi_population[candidate.origin].append(candidate.roi)
+    # Sort each origin once: the percentile is then a binary search per candidate,
+    # not a scan of the whole population.
+    sorted_roi = {origin: sorted(values) for origin, values in roi_population.items()}
     tiered: list[RefactoringCandidate] = []
     for candidate in candidates:
         tier = assign_tier(
@@ -883,7 +896,7 @@ def assess_repo(
             candidate.blast_radius,
             candidate.roi,
             candidate.antipatterns,
-            roi_percentile=roi_percentile(candidate.roi, roi_population[candidate.origin]),
+            roi_percentile=_roi_percentile_sorted(candidate.roi, sorted_roi[candidate.origin]),
             metric_only=metric_only_by_id[candidate.node_id],
         )
         tier_counter[tier.value] += 1

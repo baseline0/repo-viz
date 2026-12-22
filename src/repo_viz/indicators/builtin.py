@@ -14,13 +14,18 @@ higher is better, a value at or below the low/high break-even takes the worse st
   treats DI tags as symbol-owned: a file or membrane never inherits them, and a
   class the repo-wide shape index calls data, an exception or a port is exempt.
 - ``coverage`` — optional evaluator; returns ``na`` unless coverage data is supplied.
-- ``_node_path`` / ``_produced`` — resolve a symbol to its enclosing file for
-  producers that report file-wide aggregates.
+- ``_node_path`` / ``_churn_for`` / ``_produced`` — resolve a symbol to its
+  enclosing file for producers that report file-wide aggregates; the node, path
+  and churn lookups are memoized on the evaluation context, never rescanned.
+- ``arch_drift`` — cross-boundary aggregate edges for a membrane and its
+  descendants; the child and aggregate-edge indexes are memoized on the context.
 - ``_produced_owned`` — exact-node lookup for symbol-owned producers; a symbol
   never inherits its file's aggregate (used by ``exception_swallow``).
 """
 
 from __future__ import annotations
+
+from typing import cast
 
 from repo_viz.indicators.producers import _is_test_file as _is_test_path
 from repo_viz.indicators.spec import Evaluation, EvaluationContext, State
@@ -56,17 +61,46 @@ def _threshold(context: EvaluationContext, name: str, default: float) -> float:
     return context.thresholds.get(name, default)
 
 
+def _nodes_by_id(context: EvaluationContext) -> dict[str, Node]:
+    """Node index memoized on the context; parent lookups stop scanning the graph."""
+    index = context.memo.get("nodes_by_id")
+    if index is None:
+        index = {node.id: node for node in context.graph.nodes}
+        context.memo["nodes_by_id"] = index
+    return cast(dict[str, Node], index)
+
+
+def _churn_by_path(context: EvaluationContext) -> dict[str, int]:
+    """Enclosing-file churn memoized on the context, first non-zero node per path."""
+    index = context.memo.get("churn_by_path")
+    if index is None:
+        churn: dict[str, int] = {}
+        for item in context.graph.nodes:
+            if item.path is not None and item.metrics.churn_30d:
+                churn.setdefault(str(item.path), item.metrics.churn_30d)
+        context.memo["churn_by_path"] = churn
+        index = churn
+    return cast(dict[str, int], index)
+
+
 def _node_path(node: Node, context: EvaluationContext) -> str:
     """Resolve a symbol to its enclosing file path so file-level producers apply."""
+    key = ("node_path", node.id)
+    cached = context.memo.get(key)
+    if cached is not None:
+        return cast(str, cached)
     current = node
     seen: set[str] = set()
+    parents = _nodes_by_id(context)
     while current.path is None and current.parent is not None and current.parent not in seen:
         seen.add(current.parent)
-        parent = next((item for item in context.graph.nodes if item.id == current.parent), None)
+        parent = parents.get(current.parent)
         if parent is None:
             break
         current = parent
-    return current.path or node.id
+    result = current.path or node.id
+    context.memo[key] = result
+    return result
 
 
 def _produced(context: EvaluationContext, metric: str, node: Node) -> float | None:
@@ -110,10 +144,13 @@ def _churn_for(node: Node, context: EvaluationContext) -> int:
     if node.metrics.churn_30d:
         return node.metrics.churn_30d
     path = _node_path(node, context)
-    return next(
-        (item.metrics.churn_30d for item in context.graph.nodes if item.path == path and item.metrics.churn_30d),
-        0,
-    )
+    key = ("churn", path)
+    cached = context.memo.get(key)
+    if cached is not None:
+        return cast(int, cached)
+    value = _churn_by_path(context).get(path, 0)
+    context.memo[key] = value
+    return value
 
 
 def security(node: Node, _context: EvaluationContext) -> Evaluation:
@@ -267,23 +304,52 @@ def code_health(node: Node, context: EvaluationContext) -> Evaluation:
     return Evaluation(State.VERIFIED, value, "above the high break-even")
 
 
+def _children_by_parent(context: EvaluationContext) -> dict[str, tuple[str, ...]]:
+    """Child ids by parent, memoized on the context."""
+    index = context.memo.get("children_by_parent")
+    if index is None:
+        children: dict[str, list[str]] = {}
+        for item in context.graph.nodes:
+            if item.parent is not None:
+                children.setdefault(item.parent, []).append(item.id)
+        index = {key: tuple(value) for key, value in children.items()}
+        context.memo["children_by_parent"] = index
+    return cast(dict[str, tuple[str, ...]], index)
+
+
+def _aggregate_edges_by_endpoint(context: EvaluationContext) -> dict[str, tuple[int, ...]]:
+    """Positions of aggregate edges touching each node, memoized on the context."""
+    index = context.memo.get("aggregate_edges_by_endpoint")
+    if index is None:
+        incident: dict[str, list[int]] = {}
+        for position, edge in enumerate(context.graph.edges):
+            if edge.kind is not EdgeKind.AGGREGATE:
+                continue
+            incident.setdefault(edge.source, []).append(position)
+            if edge.target != edge.source:
+                incident.setdefault(edge.target, []).append(position)
+        index = {key: tuple(value) for key, value in incident.items()}
+        context.memo["aggregate_edges_by_endpoint"] = index
+    return cast(dict[str, tuple[int, ...]], index)
+
+
 def arch_drift(node: Node, context: EvaluationContext) -> Evaluation:
     """Cross-boundary macro edges touching a membrane and its descendants."""
     if node.kind.value != "membrane":
         return Evaluation(State.NA, None, "structural drift is a membrane-level signal")
+    children = _children_by_parent(context)
     members = {node.id}
-    growing = True
-    while growing:
-        growing = False
-        for candidate in context.graph.nodes:
-            if candidate.parent in members and candidate.id not in members:
-                members.add(candidate.id)
-                growing = True
-    value = sum(
-        1
-        for edge in context.graph.edges
-        if edge.kind is EdgeKind.AGGREGATE and (edge.source in members or edge.target in members)
-    )
+    queue = [node.id]
+    while queue:
+        for child in children.get(queue.pop(), ()):
+            if child not in members:
+                members.add(child)
+                queue.append(child)
+    incident = _aggregate_edges_by_endpoint(context)
+    touched: set[int] = set()
+    for member in members:
+        touched.update(incident.get(member, ()))
+    value = len(touched)
     if value <= 0:
         return Evaluation(State.NA, 0, "no cross-boundary evidence")
     if value >= _threshold(context, "violation", _DRIFT_VIOLATION):

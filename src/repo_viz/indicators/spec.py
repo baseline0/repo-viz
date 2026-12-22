@@ -131,7 +131,12 @@ class IndicatorConfig:
 
 @dataclass(frozen=True, slots=True)
 class EvaluationContext:
-    """Everything an evaluator may read; evaluators must be pure."""
+    """Everything an evaluator may read; evaluators must be pure.
+
+    ``memo`` holds derived lookups (node, path and churn indexes) shared by every
+    evaluator call over the same graph; it is excluded from equality and never
+    changes a result, only how often a lookup is computed.
+    """
 
     graph: GraphSnapshot
     trigger: str
@@ -139,6 +144,7 @@ class EvaluationContext:
     coverage: Mapping[str, float] = field(default_factory=dict)
     values: Mapping[str, Mapping[str, float | str]] = field(default_factory=dict)
     thresholds: Mapping[str, float] = field(default_factory=dict)
+    memo: dict[object, object] = field(default_factory=dict, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

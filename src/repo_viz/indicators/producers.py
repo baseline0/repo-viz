@@ -16,9 +16,11 @@
 - ``shape_index_from_source`` / ``shape_index_slice`` — the same-repo shape index:
   class name to data/exception/port classification, merged across every file so the
   sentinel can tell a constructed collaborator from a constructed record.
-- ``collect_values`` — merge every producer's map for one checkout; with an
-  ``ArtifactCache`` each file's slices are keyed by its content digest and reused
-  across runs, while the repository-wide co-change map is recomputed.
+- ``collect_values`` — merge every producer's map for one checkout; each file is
+  read and parsed once and its source and AST are shared by every per-file
+  producer. With an ``ArtifactCache`` each file's slices are keyed by its content
+  digest and reused across runs, while the repository-wide co-change map is
+  recomputed.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ from pathlib import Path
 
 from repo_viz.cache import ArtifactCache, digest_bytes, digest_json
 from repo_viz.classify import EGRESS_SIGNATURES, is_ingress_decorator, is_ingress_registration
-from repo_viz.metrics import SHAPE_PRECEDENCE, ShapeKind, build_shape_index
+from repo_viz.metrics import SHAPE_PRECEDENCE, ShapeKind, build_shape_index, shape_index_from_tree
 
 _MARKER = re.compile(r"\b(TODO|FIXME|HACK|XXX|BUG)\b")
 _DB_PREFIXES = EGRESS_SIGNATURES["db"]
@@ -111,6 +113,14 @@ def _matches_db_prefix(dotted: str) -> bool:
     return any(dotted == prefix.rstrip(".") or dotted.startswith(prefix) for prefix in _DB_PREFIXES)
 
 
+def _parse_tree(source: str) -> ast.AST | None:
+    """Parse source once; None when it is not valid Python."""
+    try:
+        return ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+
+
 def _local_nodes(scope: ast.AST) -> Iterable[ast.AST]:
     """Yield nodes owned by ``scope``, excluding nested function and class bodies."""
     yield scope
@@ -124,9 +134,8 @@ def _is_connect(call: ast.Call) -> bool:
     return _dotted_name(call.func).split(".")[-1] == "connect"
 
 
-def _bound_connects(scope: ast.AST) -> set[int]:
+def _bound_connects(nodes: tuple[ast.AST, ...]) -> set[int]:
     """Connect-call identities in one scope that carry an explicit bounded wait."""
-    nodes = tuple(_local_nodes(scope))
     bindings: dict[str, set[int]] = {}
     bounded: set[int] = set()
     for node in nodes:
@@ -158,10 +167,10 @@ def _bound_connects(scope: ast.AST) -> set[int]:
     return bounded
 
 
-def _registered_handlers(scope: ast.AST) -> set[str]:
+def _registered_handlers(nodes: Iterable[ast.AST]) -> set[str]:
     """Function names passed to framework route-registration calls in one scope."""
     names: set[str] = set()
-    for node in _local_nodes(scope):
+    for node in nodes:
         if not isinstance(node, ast.Call) or not is_ingress_registration(_dotted_name(node.func)):
             continue
         for argument in node.args[1:]:
@@ -195,33 +204,34 @@ def _is_db_call(call: ast.Call, db_variables: set[str]) -> bool:
     return _matches_db_prefix(dotted) or (parts[0] in db_variables and parts[-1] in _DB_METHODS)
 
 
-def blocking_persistence_from_source(source: str) -> tuple[tuple[str, int], ...]:
+def blocking_persistence_from_source(source: str, *, tree: ast.AST | None = None) -> tuple[tuple[str, int], ...]:
     """Return ``(signal, line)`` findings by parsing source; never execute it.
 
-    Decorators and registration calls mark request handlers. A bounded wait is
-    credited only to the connect in the same scope, never to a call elsewhere in
-    the file; a retry loop needs a deadline, not a sleep.
+    ``tree`` is an already parsed module, so a caller running several producers
+    over one file parses it once. Decorators and registration calls mark request
+    handlers. A bounded wait is credited only to the connect in the same scope,
+    never to a call elsewhere in the file; a retry loop needs a deadline, not a sleep.
     """
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError):
+    parsed = tree if tree is not None else _parse_tree(source)
+    if parsed is None:
         return ()
-    variables = _db_variables(tree)
+    variables = _db_variables(parsed)
     findings: set[tuple[str, int]] = set()
-    registered = _registered_handlers(tree)
-    functions = tuple(node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
-    scopes: tuple[ast.AST, ...] = (tree, *functions)
-    bounded_by_scope = {id(scope): _bound_connects(scope) for scope in scopes}
+    functions = tuple(node for node in ast.walk(parsed) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    scopes: tuple[ast.AST, ...] = (parsed, *functions)
+    local_by_scope = {id(scope): tuple(_local_nodes(scope)) for scope in scopes}
+    registered = _registered_handlers(local_by_scope[id(parsed)])
+    bounded_by_scope = {id(scope): _bound_connects(local_by_scope[id(scope)]) for scope in scopes}
 
     missing_timeouts: set[int] = set()
     for scope in scopes:
         bounded = bounded_by_scope[id(scope)]
-        for node in _local_nodes(scope):
+        for node in local_by_scope[id(scope)]:
             if isinstance(node, ast.Call) and _is_connect(node) and id(node) not in bounded:
                 missing_timeouts.add(node.lineno)
     findings.update(("missing_db_timeout", line) for line in missing_timeouts)
 
-    for node in _local_nodes(tree):
+    for node in local_by_scope[id(parsed)]:
         if (
             isinstance(node, (ast.Assign, ast.AnnAssign))
             and isinstance(node.value, ast.Call)
@@ -234,7 +244,7 @@ def blocking_persistence_from_source(source: str) -> tuple[tuple[str, int], ...]
             any(is_ingress_decorator(_dotted_name(decorator)) for decorator in scope.decorator_list)
             or scope.name in registered
         )
-        scope_calls = [node for node in _local_nodes(scope) if isinstance(node, ast.Call)]
+        scope_calls = [node for node in local_by_scope[id(scope)] if isinstance(node, ast.Call)]
         db_calls = [call for call in scope_calls if _is_db_call(call, variables)]
 
         if handler and db_calls:
@@ -245,7 +255,7 @@ def blocking_persistence_from_source(source: str) -> tuple[tuple[str, int], ...]
             )
             findings.add((signal, db_calls[0].lineno))
 
-        for loop in _local_nodes(scope):
+        for loop in local_by_scope[id(scope)]:
             if not isinstance(loop, (ast.For, ast.While)):
                 continue
             loop_calls = [node for node in _local_nodes(loop) if isinstance(node, ast.Call)]
@@ -260,6 +270,19 @@ def blocking_persistence_from_source(source: str) -> tuple[tuple[str, int], ...]
                 findings.add(("unbounded_db_retry", loop.lineno))
 
     return tuple(sorted(findings, key=lambda item: (item[1], item[0])))
+
+
+def _persistence_slices(
+    source: str, tree: ast.AST | None, rel_path: str
+) -> tuple[dict[str, float | str], dict[str, float | str]]:
+    """Blocking-persistence counts and locators for one parsed file."""
+    findings = blocking_persistence_from_source(source, tree=tree)
+    if not findings:
+        return {}, {}
+    return (
+        {rel_path: float(len(findings))},
+        {rel_path: "; ".join(f"{rel_path}:{line} {signal}" for signal, line in findings)},
+    )
 
 
 def blocking_persistence_values(repo_root: Path, rel_paths: Iterable[str]) -> tuple[dict[str, float], dict[str, str]]:
@@ -278,19 +301,18 @@ def blocking_persistence_values(repo_root: Path, rel_paths: Iterable[str]) -> tu
 _PER_FILE_VALUES_SCHEMA = "repo-viz/producer-values@3"
 
 
-def symbol_visibility_from_source(source: str) -> tuple[int, int]:
+def symbol_visibility_from_source(source: str, *, tree: ast.AST | None = None) -> tuple[int, int]:
     """Count imported public and private symbol names; a leading underscore is private.
 
     ``from x import a, _b`` contributes one public and one private name. For a
     plain ``import pkg.mod`` the final module component is the imported name.
-    A wildcard import names no symbol and is ignored.
+    A wildcard import names no symbol and is ignored. ``tree`` reuses a parse.
     """
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
+    parsed = tree if tree is not None else _parse_tree(source)
+    if parsed is None:
         return 0, 0
     public = private = 0
-    for node in ast.walk(tree):
+    for node in ast.walk(parsed):
         if isinstance(node, ast.ImportFrom):
             imported = [alias.name for alias in node.names]
         elif isinstance(node, ast.Import):
@@ -307,6 +329,16 @@ def symbol_visibility_from_source(source: str) -> tuple[int, int]:
     return public, private
 
 
+def _visibility_slices(source: str, tree: ast.AST | None, rel_path: str) -> dict[str, dict[str, float | str]]:
+    """Coupling's public/private import counts for one file; both keys stay together."""
+    public, private = symbol_visibility_from_source(source, tree=tree)
+    result: dict[str, dict[str, float | str]] = {"public_symbols": {}, "private_symbols": {}}
+    if public or private:
+        result["public_symbols"][rel_path] = float(public)
+        result["private_symbols"][rel_path] = float(private)
+    return result
+
+
 def symbol_visibility_counts(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, dict[str, float | str]]:
     """Public and private imported-symbol counts per file, keyed for coupling.
 
@@ -316,16 +348,14 @@ def symbol_visibility_counts(repo_root: Path, rel_paths: Iterable[str]) -> dict[
     result: dict[str, dict[str, float | str]] = {"public_symbols": {}, "private_symbols": {}}
     for rel_path in rel_paths:
         source = (repo_root / rel_path).read_text(encoding="utf-8", errors="ignore")
-        public, private = symbol_visibility_from_source(source)
-        if public or private:
-            result["public_symbols"][rel_path] = float(public)
-            result["private_symbols"][rel_path] = float(private)
+        for name, values in _visibility_slices(source, None, rel_path).items():
+            result[name].update(values)
     return result
 
 
-def shape_index_from_source(source: str) -> dict[str, float | str]:
+def shape_index_from_source(source: str, *, tree: ast.AST | None = None) -> dict[str, float | str]:
     """Classify every shape declared in one source: class name to kind value."""
-    index = build_shape_index([source])
+    index = shape_index_from_tree(tree) if tree is not None else build_shape_index([source])
     return {name: kind.value for name, kind in index.declared.items()}
 
 
@@ -344,23 +374,30 @@ def merge_shape_index(target: dict[str, float | str], incoming: dict[str, float 
             target[name] = candidate.value
 
 
-def _file_value_slices(repo_root: Path, rel_path: str) -> dict[str, dict[str, float | str]]:
-    """Every per-file producer's contribution for one file.
+def _file_value_slices(repo_root: Path, rel_path: str, source: str | None = None) -> dict[str, dict[str, float | str]]:
+    """Every per-file producer's contribution for one file, over one parse.
 
-    Each producer processes paths independently, so merging these slices over all
-    files reproduces the single-pass maps exactly.
+    The file is read and parsed once; each producer receives the same source text
+    and AST instead of re-reading and re-parsing it. Each producer processes paths
+    independently, so merging these slices over all files reproduces the
+    single-pass maps exactly.
     """
-    persistence_counts, persistence_locators = blocking_persistence_values(repo_root, [rel_path])
+    text = (repo_root / rel_path).read_text(encoding="utf-8", errors="ignore") if source is None else source
+    tree = _parse_tree(text)
+    persistence_counts, persistence_locators = _persistence_slices(text, tree, rel_path)
+    test_smell_counts, test_smell_locators = _test_smell_slices(text, tree, rel_path)
+    swallow_counts, swallow_locators = _exception_swallow_slices(text, tree, rel_path)
+    satd_count = satd_from_source(text)
     return {
         "blocking_persistence": dict(persistence_counts),
         "blocking_persistence_locators": dict(persistence_locators),
-        "satd": dict(satd_counts(repo_root, [rel_path])),
-        "test_smells": dict(count_test_smells(repo_root, [rel_path])),
-        "test_smell_locators": dict(locate_test_smells(repo_root, [rel_path])),
-        "exception_swallow": dict(count_exception_swallow(repo_root, [rel_path])),
-        "exception_swallow_locators": dict(locate_exception_swallow(repo_root, [rel_path])),
-        "shape_index": shape_index_slice(repo_root, rel_path),
-        **symbol_visibility_counts(repo_root, [rel_path]),
+        "satd": {rel_path: float(satd_count)} if satd_count else {},
+        "test_smells": dict(test_smell_counts),
+        "test_smell_locators": dict(test_smell_locators),
+        "exception_swallow": dict(swallow_counts),
+        "exception_swallow_locators": dict(swallow_locators),
+        "shape_index": shape_index_from_source(text, tree=tree),
+        **_visibility_slices(text, tree, rel_path),
     }
 
 
@@ -393,12 +430,13 @@ def collect_values(
     for rel_path in paths:
         slices: dict[str, dict[str, float | str]] | None = None
         key = ""
+        raw = (repo_root / rel_path).read_bytes()
+        source = raw.decode("utf-8", errors="ignore")
         if cache is not None:
-            source = (repo_root / rel_path).read_bytes()
-            key = digest_json({"schema": _PER_FILE_VALUES_SCHEMA, "path": rel_path, "source": digest_bytes(source)})
+            key = digest_json({"schema": _PER_FILE_VALUES_SCHEMA, "path": rel_path, "source": digest_bytes(raw)})
             slices = cache.get("producer-values", key)
         if slices is None:
-            slices = _file_value_slices(repo_root, rel_path)
+            slices = _file_value_slices(repo_root, rel_path, source=source)
             if cache is not None:
                 cache.put("producer-values", key, slices)
         for name, values in slices.items():
@@ -600,22 +638,24 @@ def _same_expr(left: ast.expr, right: ast.expr) -> bool:
     return ast.dump(left, include_attributes=False) == ast.dump(right, include_attributes=False)
 
 
-def scan_test_smells(source: str, rel_path: str = "<test>") -> tuple[dict[str, str | int], ...]:
+def scan_test_smells(
+    source: str, rel_path: str = "<test>", *, tree: ast.AST | None = None
+) -> tuple[dict[str, str | int], ...]:
     """Return deterministic high-confidence test-smell findings for one test file.
 
     V1 rules (TS001-TS008) are static-only and scoped to unit-style test files by
     the caller. Findings are dicts with rule_id/path/line/symbol/detail for audit.
+    ``tree`` reuses a parse the caller already made.
     """
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError):
+    parsed = tree if tree is not None else _parse_tree(source)
+    if parsed is None:
         return ()
 
-    model_defaults = _model_defaults(tree)
+    model_defaults = _model_defaults(parsed)
     findings: list[dict[str, str | int]] = []
     imported_sleep = False
     imported_asyncio_sleep = False
-    for node in ast.walk(tree):
+    for node in ast.walk(parsed):
         if (
             isinstance(node, ast.ImportFrom)
             and node.module == "time"
@@ -783,9 +823,24 @@ def scan_test_smells(source: str, rel_path: str = "<test>") -> tuple[dict[str, s
                 self._add("TS004", node.lineno, f"Broad pytest.raises({exc}) assertion")
             self.generic_visit(node)
 
-    Visitor().visit(tree)
+    Visitor().visit(parsed)
     findings.sort(key=lambda item: (int(item["line"]), str(item["rule_id"]), str(item["symbol"])))
     return tuple(findings)
+
+
+def _test_smell_slices(
+    source: str, tree: ast.AST | None, rel_path: str
+) -> tuple[dict[str, float | str], dict[str, float | str]]:
+    """Test-smell counts and locators for one file, from a single scan."""
+    if not _is_test_file(rel_path):
+        return {}, {}
+    findings = scan_test_smells(source, rel_path, tree=tree)
+    if not findings:
+        return {}, {}
+    return (
+        {rel_path: float(len(findings))},
+        {rel_path: "; ".join(f"{item['path']}:{item['line']} {item['rule_id']}" for item in findings)},
+    )
 
 
 def count_test_smells(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, float]:
@@ -868,17 +923,18 @@ def _broad_suppress(call: ast.Call) -> bool:
     return bool(names & _BROAD_EXCEPTION_NAMES)
 
 
-def scan_exception_swallow(source: str, rel_path: str = "<module>") -> tuple[dict[str, str | int], ...]:
+def scan_exception_swallow(
+    source: str, rel_path: str = "<module>", *, tree: ast.AST | None = None
+) -> tuple[dict[str, str | int], ...]:
     """Return deterministic high-confidence exception-swallow findings for one file.
 
     V1 rules (ES001-ES004) are static-only and apply to every tracked Python file.
     Findings are dicts with rule_id/path/line/symbol/detail for audit; ``symbol``
     is the owning node id: ``rel_path`` at module scope and
-    ``rel_path::Outer::inner`` inside a class or function.
+    ``rel_path::Outer::inner`` inside a class or function. ``tree`` reuses a parse.
     """
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError):
+    parsed = tree if tree is not None else _parse_tree(source)
+    if parsed is None:
         return ()
 
     findings: list[dict[str, str | int]] = []
@@ -933,7 +989,7 @@ def scan_exception_swallow(source: str, rel_path: str = "<module>") -> tuple[dic
                 self._add("ES004", node.lineno, "contextlib.suppress of a broad exception")
             self.generic_visit(node)
 
-    Visitor().visit(tree)
+    Visitor().visit(parsed)
     findings.sort(key=lambda item: (int(item["line"]), str(item["rule_id"]), str(item["symbol"])))
     return tuple(findings)
 
@@ -952,6 +1008,21 @@ def _findings_by_symbol(findings: tuple[_Finding, ...], rel_path: str) -> dict[s
 
 def _locator_text(items: Iterable[_Finding]) -> str:
     return "; ".join(f"{item['path']}:{item['line']} {item['rule_id']}" for item in items)
+
+
+def _exception_swallow_slices(
+    source: str, tree: ast.AST | None, rel_path: str
+) -> tuple[dict[str, float | str], dict[str, float | str]]:
+    """Exception-swallow counts and locators, per file aggregate and owning symbol."""
+    findings = scan_exception_swallow(source, rel_path, tree=tree)
+    if not findings:
+        return {}, {}
+    counts: dict[str, float | str] = {rel_path: float(len(findings))}
+    locators: dict[str, float | str] = {rel_path: _locator_text(findings)}
+    for owner, items in _findings_by_symbol(findings, rel_path).items():
+        counts[owner] = float(len(items))
+        locators[owner] = _locator_text(items)
+    return counts, locators
 
 
 def count_exception_swallow(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, float]:

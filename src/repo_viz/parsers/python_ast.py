@@ -2,14 +2,19 @@
 
 ## Specification Map
 
-- ``parse_source`` — pure entry point; takes source text, never touches the filesystem.
-  It indexes the shapes declared in that text and accepts an optional repo-wide
-  ``known_symbols`` index so imported calls land on the defining symbol.
+- ``parse_source`` / ``collect_source`` / ``resolve_source`` — pure entry points;
+  they take source text (or an already parsed tree) and never touch the filesystem.
+  ``parse_source`` indexes the shapes declared in that text and accepts an optional
+  repo-wide ``known_symbols`` index so imported calls land on the defining symbol.
+  ``collect_source`` visits a module once and defers its calls; ``resolve_source``
+  finishes them against the symbol index, so parsing a repository needs one parse
+  per file instead of one per pass.
 - ``ParseResult`` — symbol nodes plus leaf edges for one module.
 - ``resolve_from`` — Python relative-import resolution against the containing package.
 - ``_Collector`` — one AST walk that records definitions, imports and pending calls;
   ``resolve_pending_calls`` resolves them afterwards, so a forward reference
-  (``def a(): b()`` before ``def b``) still creates a call edge.
+  (``def a(): b()`` before ``def b``) still creates a call edge. A pending call
+  keeps only the target's shape, never its AST subtree.
 - ``_Collector._import_edge`` — one import edge per (module, line); a ``from x import
   a, b, c`` statement carries all aliases in ``Edge.names`` instead of repeating an
   identical edge, while weight stays one per edge.
@@ -33,18 +38,18 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Collection, Iterable, Mapping
+from dataclasses import dataclass, field, replace
 
 from repo_viz.classify import classify_call, is_ingress_decorator
 from repo_viz.metrics import (
     ShapeIndex,
     ShapeKind,
-    build_shape_index,
     cognitive_complexity,
     cyclomatic,
     is_untyped,
     loc,
+    shape_index_from_tree,
 )
 from repo_viz.model import Edge, EdgeKind, Metrics, Node, NodeKind, Track
 from repo_viz.roles import class_role, function_role, role_tag
@@ -295,21 +300,35 @@ def is_likely_class_instantiation(expr: ast.expr, shapes: ShapeIndex | None = No
     return not index.is_shape(name)
 
 
+_SINGLETON_ACCESSORS = frozenset({"get_instance", "instance", "get_default", "default_instance"})
+
+
+def _state_access(node: ast.AST) -> tuple[bool, bool]:
+    """(uses global/nonlocal, calls a singleton accessor) from one AST walk."""
+    global_state = False
+    singleton = False
+    for child in ast.walk(node):
+        if isinstance(child, (ast.Global, ast.Nonlocal)):
+            global_state = True
+        elif (
+            isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Attribute)
+            and child.func.attr in _SINGLETON_ACCESSORS
+        ):
+            singleton = True
+        if global_state and singleton:
+            break
+    return global_state, singleton
+
+
 def has_global_state_access(node: ast.AST) -> bool:
     """Return True if AST node uses global or nonlocal statements."""
-    return any(isinstance(child, (ast.Global, ast.Nonlocal)) for child in ast.walk(node))
+    return _state_access(node)[0]
 
 
 def has_singleton_access(node: ast.AST) -> bool:
     """Return True if AST node calls singleton accessors or global service locators."""
-    for child in ast.walk(node):
-        if (
-            isinstance(child, ast.Call)
-            and isinstance(child.func, ast.Attribute)
-            and child.func.attr in ("get_instance", "instance", "get_default", "default_instance")
-        ):
-            return True
-    return False
+    return _state_access(node)[1]
 
 
 def _annotation_names(annotation: ast.expr | None) -> tuple[str, ...]:
@@ -446,22 +465,22 @@ def _is_pathish(value: ast.expr, attribute: str) -> bool:
     return False
 
 
-def _attribute_has_io_use(node: ast.ClassDef, attribute: str) -> bool:
-    """True when ``self.<attribute>`` feeds an I/O-flavoured call or method."""
+def _io_attribute_roots(node: ast.ClassDef) -> frozenset[str]:
+    """``self.<attr>`` roots feeding an I/O-flavoured call or method, in one walk."""
+    roots: set[str] = set()
     for child in ast.walk(node):
         if not isinstance(child, ast.Call):
             continue
         tokens = _call_tokens(child)
-        if (
-            isinstance(child.func, ast.Attribute)
-            and _attribute_root(child.func.value) == attribute
-            and (child.func.attr in _IO_METHOD_NAMES or tokens & _IO_CALL_TOKENS)
-        ):
-            return True
+        if isinstance(child.func, ast.Attribute):
+            root = _attribute_root(child.func.value)
+            if root is not None and (child.func.attr in _IO_METHOD_NAMES or tokens & _IO_CALL_TOKENS):
+                roots.add(root)
         for argument in [*child.args, *(keyword.value for keyword in child.keywords)]:
-            if _attribute_root(argument) == attribute and tokens & _IO_CALL_TOKENS:
-                return True
-    return False
+            root = _attribute_root(argument)
+            if root is not None and tokens & _IO_CALL_TOKENS:
+                roots.add(root)
+    return frozenset(roots)
 
 
 def _stored_io_attributes(node: ast.ClassDef, shapes: ShapeIndex) -> frozenset[str]:
@@ -471,6 +490,7 @@ def _stored_io_attributes(node: ast.ClassDef, shapes: ShapeIndex) -> frozenset[s
     values, while a service keeps a handle it later reads, writes or connects with.
     """
     found: set[str] = set()
+    io_roots = _io_attribute_roots(node)
     for item in node.body:
         if not isinstance(item, _FUNCTIONS):
             continue
@@ -496,7 +516,7 @@ def _stored_io_attributes(node: ast.ClassDef, shapes: ShapeIndex) -> frozenset[s
                 isinstance(grandchild, ast.Call) and is_likely_class_instantiation(grandchild.func, shapes)
                 for grandchild in ast.walk(resolved)
             )
-            if constructs or (_is_pathish(resolved, attribute) and _attribute_has_io_use(node, attribute)):
+            if constructs or (_is_pathish(resolved, attribute) and attribute in io_roots):
                 found.add(attribute)
     return frozenset(found)
 
@@ -517,8 +537,9 @@ def _class_tags(node: ast.ClassDef, shapes: ShapeIndex, *, is_test: bool = False
     for item in node.body:
         if not isinstance(item, _FUNCTIONS):
             continue
-        uses_global = uses_global or has_global_state_access(item)
-        uses_singleton = uses_singleton or has_singleton_access(item)
+        item_global, item_singleton = _state_access(item)
+        uses_global = uses_global or item_global
+        uses_singleton = uses_singleton or item_singleton
 
     calls = frozenset() if is_test else _collaborator_calls(node, shapes)
     injected = _injected_collaborator_params(node, shapes)
@@ -555,9 +576,10 @@ def _function_tags(
     if ingress:
         tags.add("ingress")
     tags.add("untyped" if is_untyped(node) else "typed")
-    if has_global_state_access(node):
+    uses_global, uses_singleton = _state_access(node)
+    if uses_global:
         tags.update({"global_state", "tight_coupling"})
-    if has_singleton_access(node):
+    if uses_singleton:
         tags.add("tight_coupling")
     if not is_test:
         tags.update(function_instantiation_tags(node, shapes))
@@ -571,6 +593,15 @@ class ParseResult:
 
     nodes: tuple[Node, ...]
     edges: tuple[Edge, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedModule:
+    """One module visited once, its calls pending until the symbol index is known."""
+
+    module_id: str
+    nodes: tuple[Node, ...]
+    _collector: _Collector = field(repr=False)
 
 
 def resolve_from(module: str | None, level: int, package_parts: tuple[str, ...]) -> str:
@@ -624,13 +655,43 @@ class _BaseReference:
 
 
 @dataclass(frozen=True, slots=True)
+class _CallTarget:
+    """Structural shape of a call target, kept without the AST subtree."""
+
+    kind: str  # "name", "attr", "super" or "other"
+    root: str = ""
+    path: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class _PendingCall:
     """A call recorded during the walk, resolved once every definition is known."""
 
     scope: str
     class_id: str | None
-    func: ast.expr
+    target: _CallTarget
     line: int
+
+
+def _call_target(func: ast.expr) -> _CallTarget:
+    """The shape of a call target: a name, an attribute chain, ``super()`` or nothing.
+
+    Recorded instead of the expression itself so a deferred call does not keep its
+    AST alive; resolution only ever reads this shape.
+    """
+    if isinstance(func, ast.Name):
+        return _CallTarget("name", func.id)
+    if isinstance(func, ast.Attribute):
+        parts: list[str] = []
+        current: ast.expr = func
+        while isinstance(current, ast.Attribute):
+            parts.append(current.attr)
+            current = current.value
+        if isinstance(current, ast.Name):
+            return _CallTarget("attr", current.id, tuple(reversed(parts)))
+        if _is_super_call(current):
+            return _CallTarget("super", "", tuple(reversed(parts)))
+    return _CallTarget("other")
 
 
 class _Collector(ast.NodeVisitor):
@@ -644,9 +705,9 @@ class _Collector(ast.NodeVisitor):
     ) -> None:
         self.module_id = module_id
         self.package_parts = package_parts
-        self.known_modules = known_modules
-        self.known_symbols = dict(known_symbols or {})
-        self.known_symbol_ids = set(self.known_symbols.values())
+        self.known_modules: Mapping[str, str] = known_modules if known_modules is not None else {}
+        self.known_symbols: Mapping[str, str] = known_symbols if known_symbols is not None else {}
+        self.known_symbol_ids: Collection[str] = frozenset(self.known_symbols.values())
         self.shapes = shapes
         self.is_test = _is_test_module(module_id)
         self.nodes: list[Node] = []
@@ -656,6 +717,7 @@ class _Collector(ast.NodeVisitor):
         self.defined: dict[str, str] = {}
         self.symbol_ids: set[str] = set()
         self.node_ids: dict[int, str] = {}
+        self.node_positions: dict[str, int] = {}
         self.scopes: list[str] = []
         self.class_scopes: list[str] = []
         self.scope_symbols: dict[str, dict[str, str]] = {}
@@ -703,6 +765,7 @@ class _Collector(ast.NodeVisitor):
                 metrics=Metrics(complexity=complexity, cognitive_complexity=cognitive, loc=loc(node)),
             )
         )
+        self.node_positions[symbol_id] = len(self.nodes) - 1
         return symbol_id
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
@@ -826,7 +889,7 @@ class _Collector(ast.NodeVisitor):
         if dynamic is not None:
             self._import_edge(dynamic, node.lineno)
         self.pending_calls.append(
-            _PendingCall(scope=self.scope, class_id=self.class_id, func=node.func, line=node.lineno)
+            _PendingCall(scope=self.scope, class_id=self.class_id, target=_call_target(node.func), line=node.lineno)
         )
         self.generic_visit(node)
 
@@ -843,7 +906,7 @@ class _Collector(ast.NodeVisitor):
     def resolve_pending_calls(self) -> None:
         """Second pass: resolve recorded calls now that every definition is known."""
         for pending in self.pending_calls:
-            dotted = _resolve_call(self, pending.func, scope=pending.scope, class_id=pending.class_id)
+            dotted = _resolve_call(self, pending.target, scope=pending.scope, class_id=pending.class_id)
             if dotted is None:
                 continue
             kind, tracks, tags = classify_call(dotted)
@@ -958,11 +1021,16 @@ class _Collector(ast.NodeVisitor):
 
 
 def _longest_known_prefix(known_modules: Mapping[str, str], dotted: str) -> str | None:
-    """Return the mapped module for the longest dotted prefix of ``dotted``."""
-    candidates = [module for module in known_modules if dotted.startswith(module)]
-    if not candidates:
-        return None
-    return known_modules[max(candidates, key=len)]
+    """Return the mapped module for the longest dotted prefix of ``dotted``.
+
+    The empty prefix is included: a package ``__init__.py`` is indexed as module
+    ``""`` and every dotted name starts with it, so it is the fallback target.
+    """
+    for end in range(len(dotted), -1, -1):
+        module = dotted[:end]
+        if module in known_modules:
+            return known_modules[module]
+    return None
 
 
 def _dynamic_import_target(collector: _Collector, call: ast.Call) -> str | None:
@@ -997,67 +1065,92 @@ def _dynamic_import_target(collector: _Collector, call: ast.Call) -> str | None:
 
 
 def _attach_tags(collector: _Collector, scope_id: str, tags: frozenset[str]) -> None:
-    """Merge derived tags into the node for ``scope_id``."""
-    collector.nodes = [
-        Node(
-            id=node.id,
-            label=node.label,
-            kind=node.kind,
-            parent=node.parent,
-            lod_rank=node.lod_rank,
-            path=node.path,
-            tags=node.tags | tags,
-            metrics=node.metrics,
-            status=node.status,
-        )
-        if node.id == scope_id
-        else node
-        for node in collector.nodes
-    ]
+    """Merge derived tags into the node for ``scope_id`` by position, never rescanning."""
+    position = collector.node_positions.get(scope_id)
+    if position is None:
+        return
+    node = collector.nodes[position]
+    collector.nodes[position] = replace(node, tags=node.tags | tags)
 
 
 def _resolve_call(
     collector: _Collector,
-    func: ast.expr,
+    target: _CallTarget,
     *,
     scope: str,
     class_id: str | None,
 ) -> str | None:
-    """Resolve a call target against definitions, imports and the class hierarchy."""
-    if isinstance(func, ast.Name):
-        local = collector.lookup_name(scope, func.id)
+    """Resolve a call target's recorded shape against definitions, imports and the class hierarchy."""
+    if target.kind == "name":
+        local = collector.lookup_name(scope, target.root)
         if local is not None:
             return local
-        imported = collector.imported_symbols.get(func.id)
+        imported = collector.imported_symbols.get(target.root)
         if imported is not None:
             module, name = imported
             return f"{module}.{name}"
-        return collector.aliases.get(func.id)
-    if isinstance(func, ast.Attribute):
-        parts: list[str] = []
-        current: ast.expr = func
-        while isinstance(current, ast.Attribute):
-            parts.append(current.attr)
-            current = current.value
-        path = list(reversed(parts))
-        if isinstance(current, ast.Name):
-            base = current.id
-            if base in {"self", "cls"} and class_id is not None:
-                return collector.resolve_instance_method(class_id, path)
-            imported = collector.imported_symbols.get(base)
-            if imported is not None:
-                module, name = imported
-                return ".".join([module, name, *path])
-            if base in collector.aliases:
-                return ".".join([collector.aliases[base], *path])
-            local = collector.lookup_name(scope, base)
-            if local is not None:
-                candidate = "::".join([local, *path])
-                if candidate in collector.symbol_ids:
-                    return candidate
-        if _is_super_call(current):
-            return collector.resolve_super_method(class_id, path)
+        return collector.aliases.get(target.root)
+    if target.kind == "attr":
+        path = list(target.path)
+        base = target.root
+        if base in {"self", "cls"} and class_id is not None:
+            return collector.resolve_instance_method(class_id, path)
+        imported = collector.imported_symbols.get(base)
+        if imported is not None:
+            module, name = imported
+            return ".".join([module, name, *path])
+        if base in collector.aliases:
+            return ".".join([collector.aliases[base], *path])
+        local = collector.lookup_name(scope, base)
+        if local is not None:
+            candidate = "::".join([local, *path])
+            if candidate in collector.symbol_ids:
+                return candidate
+    if target.kind == "super":
+        return collector.resolve_super_method(class_id, list(target.path))
     return None
+
+
+def collect_source(
+    source: str,
+    *,
+    module_id: str,
+    package_parts: tuple[str, ...] = (),
+    known_modules: Mapping[str, str] | None = None,
+    shape_index: ShapeIndex | None = None,
+    tree: ast.AST | None = None,
+) -> CollectedModule:
+    """Visit one module once, keeping its definitions, imports and pending calls.
+
+    Call resolution needs the repository-wide symbol index, which only exists after
+    every module is collected; :func:`resolve_source` finishes the parse. Use this
+    pair when many modules are parsed together so each source is parsed once.
+    """
+    parsed = tree if tree is not None else ast.parse(source)
+    shapes = shape_index_from_tree(parsed).merged(shape_index)
+    collector = _Collector(module_id, package_parts, dict(known_modules or {}), shapes)
+    collector.visit(parsed)
+    collector.index_bases(parsed)
+    return CollectedModule(module_id=module_id, nodes=tuple(collector.nodes), _collector=collector)
+
+
+def resolve_source(
+    collected: CollectedModule,
+    known_symbols: Mapping[str, str] | None = None,
+    known_symbol_ids: Collection[str] | None = None,
+) -> ParseResult:
+    """Resolve a collected module's pending calls against the repository symbol index.
+
+    ``known_symbol_ids`` is the value set of ``known_symbols``; pass it to share one
+    immutable set across every module of a checkout instead of rebuilding it per file.
+    """
+    collector = collected._collector
+    collector.known_symbols = known_symbols if known_symbols is not None else {}
+    collector.known_symbol_ids = (
+        known_symbol_ids if known_symbol_ids is not None else frozenset(collector.known_symbols.values())
+    )
+    collector.resolve_pending_calls()
+    return ParseResult(nodes=tuple(collector.nodes), edges=tuple(collector.edges))
 
 
 def parse_source(
@@ -1068,6 +1161,7 @@ def parse_source(
     known_modules: Mapping[str, str] | None = None,
     shape_index: ShapeIndex | None = None,
     known_symbols: Mapping[str, str] | None = None,
+    tree: ast.AST | None = None,
 ) -> ParseResult:
     """Parse one module's source text into symbol nodes and leaf edges.
 
@@ -1079,11 +1173,16 @@ def parse_source(
     ``known_symbols`` maps fully dotted Python names (``pkg.core.Engine.start``) to
     symbol node ids (``pkg/core.py::Engine::start``), so a call on an imported name
     lands on the defining symbol rather than the module file.
+
+    ``tree`` is an already parsed module: a caller that keeps the AST can run the
+    local shape index and a second resolution pass without parsing the text again.
     """
-    shapes = build_shape_index({module_id: source}).merged(shape_index)
-    tree = ast.parse(source)
-    collector = _Collector(module_id, package_parts, dict(known_modules or {}), shapes, known_symbols)
-    collector.visit(tree)
-    collector.index_bases(tree)
-    collector.resolve_pending_calls()
-    return ParseResult(nodes=tuple(collector.nodes), edges=tuple(collector.edges))
+    collected = collect_source(
+        source,
+        module_id=module_id,
+        package_parts=package_parts,
+        known_modules=known_modules,
+        shape_index=shape_index,
+        tree=tree,
+    )
+    return resolve_source(collected, known_symbols)
