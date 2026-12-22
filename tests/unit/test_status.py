@@ -1,4 +1,9 @@
-"""Status-slot rules and descendant roll-up are deterministic."""
+"""Status-slot rules and descendant roll-up are deterministic.
+
+The roll-up feeds the viewer's status strip; ``local_tags`` preserves what each
+node recorded itself so assessment does not score a descendant's evidence at an
+ancestor.
+"""
 
 from __future__ import annotations
 
@@ -33,7 +38,10 @@ def test_tags_bubble_from_symbol_to_membrane() -> None:
         ),
     )
     rolled = {node.id: node for node in rollup_status(members)}
+    # The viewer keeps the union; assessment reads the recorded local evidence.
     assert "secret" in rolled["pkg"].tags
+    assert rolled["pkg"].local_tags == frozenset()
+    assert rolled["pkg/mod.py::f"].local_tags == frozenset({"secret", "untyped"})
     assert rolled["pkg"].status.security is StatusState.VIOLATION
     assert rolled["pkg"].status.efficiency is StatusState.PARTIAL
     assert rolled["pkg"].status.hygiene is StatusState.PARTIAL

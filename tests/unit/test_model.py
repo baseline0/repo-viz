@@ -72,6 +72,34 @@ def test_snapshot_rejects_duplicate_ids_and_dangling_edges() -> None:
         GraphSnapshot("r", "", "", (node,), (edge,), (), SCHEMA_VERSION)
 
 
+def test_local_tags_round_trip_and_legacy_snapshots_still_load() -> None:
+    node = Node(
+        id="a",
+        label="a",
+        kind=NodeKind.MEMBRANE,
+        parent=".",
+        tags=frozenset({"secret"}),
+        local_tags=frozenset(),
+    )
+    peer = Node(id="b", label="b", kind=NodeKind.MEMBRANE, parent=".")
+    snapshot = GraphSnapshot("r", "sha", "now", (node, peer), (), ())
+    payload = snapshot.to_dict()
+    assert payload["nodes"][0]["local_tags"] == []
+    restored = GraphSnapshot.from_dict(payload).nodes[0]
+    assert restored.tags == frozenset({"secret"})
+    assert restored.local_tags == frozenset()
+    assert restored.own_tags == frozenset()
+
+    legacy = dict(payload)
+    legacy["nodes"] = [
+        {key: value for key, value in payload["nodes"][0].items() if key != "local_tags"},
+        payload["nodes"][1],
+    ]
+    old = GraphSnapshot.from_dict(legacy).nodes[0]
+    assert old.local_tags is None
+    assert old.own_tags == frozenset({"secret"})
+
+
 def test_snapshot_serializes_enums_and_tag_sets() -> None:
     node = Node(id="a", label="a", kind=NodeKind.MEMBRANE, parent=".", tags=frozenset({"package"}))
     port = Port(

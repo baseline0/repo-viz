@@ -13,10 +13,17 @@
 - ``detect_antipatterns`` — classify architectural and code-health smells.
 - ``is_test_path`` / ``candidate_origin`` — separate test-tier candidates from source.
 - ``node_role`` — resolve a node's role, letting a file inherit its children's majority.
+- ``local_evidence_snapshot`` / ``_values_by_owner`` / ``_owned_results`` — assessment
+  reads each node's own tags and producer keys only, so one finding is scored once
+  at its owner and never at both symbol and file.
+- ``_without_owned_aggregates`` — leave only a file's module-level remainder after
+  its symbol-owned producer entries are scored.
 - ``apply_baseline_to_candidates`` — mark baseline-expected antipatterns and ratchet down.
 - ``assess_repo`` — assess a repository and rank refactoring proposals by ROI and Tier,
-  separately per origin (source and test); an optional ``ArtifactCache`` keyed by
-  commit, indicator-config digest and per-file digests reuses a previous report.
+  separately per origin (source and test); symbols are the default scope and
+  ``include_files`` adds file and membrane containers; an optional
+  ``ArtifactCache`` keyed by commit, indicator-config digest and per-file digests
+  reuses a previous report.
 - ``write_assessment`` / ``write_csv_ledger`` — atomic report and ledger artifacts.
 - ``compact_assessment`` / ``compact_fleet_assessment`` — summary-only and top-N
   projections that preserve the established candidate order.
@@ -50,8 +57,8 @@ from repo_viz.constants import CONFIG_DIR
 from repo_viz.discovery import git_output, list_python_files
 from repo_viz.indicators.producers import collect_values
 from repo_viz.indicators.registry import evaluate
-from repo_viz.indicators.spec import EvaluationContext, load_config
-from repo_viz.model import Metrics, Node, NodeKind
+from repo_viz.indicators.spec import EvaluationContext, IndicatorConfig, IndicatorResult, load_config
+from repo_viz.model import GraphSnapshot, Metrics, Node, NodeKind
 from repo_viz.roles import NodeRole, is_expected_for_role, role_from_tags
 from repo_viz.snapshot import build_snapshot
 
@@ -461,6 +468,111 @@ def node_role(node: Node, child_roles: Sequence[NodeRole] = ()) -> NodeRole:
     return role
 
 
+def local_evidence_snapshot(snapshot: GraphSnapshot) -> GraphSnapshot:
+    """Assessment input: every node's own tags, never a descendant's rolled-up union.
+
+    ``rollup_status`` keeps the viewer's union in ``Node.tags`` and the original
+    evidence in ``Node.local_tags``; this projects the latter back onto ``tags`` for
+    the assessment pipeline only.
+    """
+    return replace(snapshot, nodes=tuple(replace(node, tags=node.own_tags) for node in snapshot.nodes))
+
+
+def _owner_path(
+    key: str,
+    nodes_by_id: Mapping[str, Node],
+    path_by_id: Mapping[str, str | None],
+) -> str | None:
+    """File that owns a producer key: the exact node, or the file prefix of a symbol id.
+
+    A producer can name a symbol with a plain ``path::Outer::inner`` id while the
+    graph disambiguates a duplicate name as ``path::Outer@12::inner``; the file
+    prefix is the same, so the aggregate is reduced by the finding either way.
+    """
+    path = path_by_id.get(key)
+    if path is not None:
+        return path
+    head, separator, _ = key.partition("::")
+    return head if separator and head in nodes_by_id else None
+
+
+def _values_by_owner(
+    values: Mapping[str, Mapping[str, float | str]],
+    nodes_by_id: Mapping[str, Node],
+    path_by_id: Mapping[str, str | None],
+) -> tuple[dict[str, dict[str, float | str]], dict[str, dict[str, float | str]]]:
+    """Split producer maps into container-owned and symbol-owned entries.
+
+    A value keyed by a symbol is only visible while that symbol is scored; a
+    container keeps its own keys. One file aggregate therefore cannot be stamped
+    on every symbol the file contains.
+    """
+    container: dict[str, dict[str, float | str]] = defaultdict(dict)
+    symbol: dict[str, dict[str, float | str]] = defaultdict(dict)
+    for metric, entries in values.items():
+        for key, value in entries.items():
+            node = nodes_by_id.get(key)
+            owned_by_symbol = (node is not None and node.kind is NodeKind.SYMBOL) or (
+                node is None and "::" in key and _owner_path(key, nodes_by_id, path_by_id) is not None
+            )
+            target = symbol if owned_by_symbol else container
+            target[metric][key] = value
+    return dict(container), dict(symbol)
+
+
+def _without_owned_aggregates(
+    values: dict[str, dict[str, float | str]],
+    symbol_values: Mapping[str, Mapping[str, float | str]],
+    nodes_by_id: Mapping[str, Node],
+    path_by_id: Mapping[str, str | None],
+) -> dict[str, dict[str, float | str]]:
+    """Reduce a file aggregate by the symbol entries it already contains.
+
+    ``exception_swallow`` records both a file total and one entry per owning
+    symbol. The remainder (module-level findings) stays at the file, so a finding
+    is scored once, never at both levels.
+    """
+    for metric, entries in symbol_values.items():
+        aggregate = values.get(metric)
+        if not aggregate:
+            continue
+        owned: dict[str, float] = defaultdict(float)
+        for key, value in entries.items():
+            path = _owner_path(key, nodes_by_id, path_by_id)
+            if path is not None and isinstance(value, (int, float)):
+                owned[path] += float(value)
+        for path, count in owned.items():
+            current = aggregate.get(path)
+            if not isinstance(current, (int, float)):
+                continue
+            remainder = float(current) - count
+            if remainder <= 0:
+                del aggregate[path]
+            else:
+                aggregate[path] = remainder
+    return values
+
+
+def _owned_results(
+    config: IndicatorConfig,
+    context: EvaluationContext,
+    nodes_by_id: Mapping[str, Node],
+    path_by_id: Mapping[str, str | None],
+) -> tuple[IndicatorResult, ...]:
+    """Evaluate every indicator once per node, with only that node's own producer keys.
+
+    Containers are scored against container keys, symbols against symbol keys,
+    and each pass keeps only the results of the nodes it owns.
+    """
+    container_values, symbol_values = _values_by_owner(context.values, nodes_by_id, path_by_id)
+    container_values = _without_owned_aggregates(container_values, symbol_values, nodes_by_id, path_by_id)
+    container_results = evaluate(config, replace(context, values=container_values))
+    symbol_results = evaluate(config, replace(context, values=symbol_values))
+    return tuple(
+        result for result in container_results if nodes_by_id[result.node_id].kind is not NodeKind.SYMBOL
+    ) + tuple(result for result in symbol_results if nodes_by_id[result.node_id].kind is NodeKind.SYMBOL)
+
+
 def apply_baseline_to_candidates(
     candidates: Sequence[RefactoringCandidate],
     baseline: FalsePositiveBaseline,
@@ -496,6 +608,7 @@ def _assessment_cache_key(
     baseline_path: Path,
     days: int,
     source_only: bool,
+    include_files: bool,
 ) -> str:
     """Digest the report's inputs: commit, indicator config, baseline, file contents, window and scope.
 
@@ -513,6 +626,7 @@ def _assessment_cache_key(
             "files": _file_manifest(repo, files),
             "days": days,
             "source_only": source_only,
+            "include_files": include_files,
             "window_end": datetime.now(UTC).date().isoformat(),
         }
     )
@@ -524,6 +638,7 @@ def assess_repo(
     days: int = 30,
     config_path: Path | None = None,
     source_only: bool = False,
+    include_files: bool = False,
     baseline_path: Path | None = None,
     prune_baseline: bool = False,
     cache: ArtifactCache | None = None,
@@ -531,7 +646,9 @@ def assess_repo(
     """Run full static analysis on a repository and rank refactoring proposals by ROI and Tier.
 
     Source and test candidates are ranked separately (each origin restarts at rank
-    1). ``source_only`` drops test-tier candidates. A per-repo baseline at
+    1). ``source_only`` drops test-tier candidates. Candidates are symbols by
+    default; ``include_files`` also scores file and membrane containers, where a
+    producer's file aggregate is owned. A per-repo baseline at
     ``config/false-positive-baseline.toml`` marks expected antipatterns and is
     ratcheted down when ``prune_baseline`` is set.
 
@@ -555,18 +672,19 @@ def assess_repo(
             baseline_path=resolved_baseline,
             days=days,
             source_only=source_only,
+            include_files=include_files,
         )
         entry = cache.get("assessment", cache_key)
         if entry is not None and isinstance(entry.get("payload"), dict):
             return RepoAssessment.from_dict(entry["payload"])
 
-    snapshot = build_snapshot(repo, days=days)
+    snapshot = local_evidence_snapshot(build_snapshot(repo, days=days))
     values = collect_values(repo, files, days=days, cache=cache)
-    context = EvaluationContext(graph=snapshot, trigger="render", values=values)
-    results = evaluate(load_config(resolved_config), context)
-
     nodes_by_id = {node.id: node for node in snapshot.nodes}
     path_by_id = {node.id: _resolve_path(node, nodes_by_id) for node in snapshot.nodes}
+    context = EvaluationContext(graph=snapshot, trigger="render", values=values)
+    results = _owned_results(load_config(resolved_config), context, nodes_by_id, path_by_id)
+
     origin_by_id = {node.id: candidate_origin(path_by_id[node.id]) for node in snapshot.nodes}
     base_roles = {node.id: role_from_tags(node.tags) for node in snapshot.nodes}
     child_roles: dict[str, list[NodeRole]] = defaultdict(list)
@@ -588,11 +706,12 @@ def assess_repo(
     origin_counter: Counter[str] = Counter()
     degraded_node_ids: set[str] = set()
 
-    # Analyze all concrete file and symbol nodes (skip root container '.' and external)
+    # Symbols are the default candidates; file and membrane containers are opt-in
+    # because their evidence is an aggregate of what their descendants already own.
     for node in snapshot.nodes:
         if node.id in {".", "external"}:
             continue
-        if node.kind is NodeKind.MEMBRANE and not node.path:
+        if not include_files and node.kind is not NodeKind.SYMBOL:
             continue
         origin = origin_by_id[node.id]
         if source_only and origin is CandidateOrigin.TEST:
@@ -762,6 +881,7 @@ def walk_fleet(
     days: int = 30,
     config_path: Path | None = None,
     source_only: bool = False,
+    include_files: bool = False,
     cache: ArtifactCache | None = None,
 ) -> FleetAssessment:
     """Walk all matching fleet and tool repos, assessing each and compiling a fleet ledger."""
@@ -785,6 +905,7 @@ def walk_fleet(
                 days=days,
                 config_path=config_path,
                 source_only=source_only,
+                include_files=include_files,
                 cache=cache,
             )
             for k, count in assessment.antipattern_counts.items():

@@ -3,7 +3,9 @@
 ## Specification Map
 
 - ``status_for`` — pure rule table turning tags and complexity into five slot states.
-- ``rollup_status`` — union tags/max complexity from descendants into ancestor nodes.
+- ``rollup_status`` — union tags/max complexity from descendants for the viewer's
+  status strip, while recording each node's own tags in ``Node.local_tags`` so
+  assessment can read node-local evidence.
 """
 
 from __future__ import annotations
@@ -77,9 +79,15 @@ def ingress_present(tags: frozenset[str]) -> bool:
 
 
 def rollup_status(nodes: tuple[Node, ...]) -> tuple[Node, ...]:
-    """Union tags and maximum complexity down the ancestor chain, then set status strips."""
+    """Union tags and maximum complexity down the ancestor chain, then set status strips.
+
+    The union feeds the viewer's status strip and stays in ``Node.tags``; the
+    evidence a node recorded itself is preserved in ``Node.local_tags`` so
+    assessment can score each finding at its owner instead of at every ancestor.
+    """
     parents = {node.id: node.parent for node in nodes}
-    tags: dict[str, set[str]] = {node.id: set(node.tags) for node in nodes}
+    local: dict[str, frozenset[str]] = {node.id: node.own_tags for node in nodes}
+    tags: dict[str, set[str]] = {node.id: set(local[node.id]) for node in nodes}
     complexity: dict[str, int] = {node.id: node.metrics.complexity for node in nodes}
     has_symbols: dict[str, bool] = {node.id: node.kind.value == "symbol" for node in nodes}
 
@@ -88,7 +96,7 @@ def rollup_status(nodes: tuple[Node, ...]) -> tuple[Node, ...]:
         seen: set[str] = set()
         while current is not None and current not in seen:
             seen.add(current)
-            tags[current].update(node.tags)
+            tags[current].update(local[node.id])
             complexity[current] = max(complexity[current], node.metrics.complexity)
             has_symbols[current] = has_symbols[current] or node.kind.value == "symbol"
             current = parents.get(current)
@@ -102,5 +110,12 @@ def rollup_status(nodes: tuple[Node, ...]) -> tuple[Node, ...]:
             arc_start_deg=node.status.arc_start_deg,
             arc_end_deg=node.status.arc_end_deg,
         )
-        result.append(replace(node, tags=frozenset(tags[node.id]), status=strip))
+        result.append(
+            replace(
+                node,
+                tags=frozenset(tags[node.id]),
+                local_tags=frozenset(local[node.id]),
+                status=strip,
+            )
+        )
     return tuple(result)

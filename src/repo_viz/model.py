@@ -3,7 +3,8 @@
 ## Specification Map
 
 - ``SCHEMA_VERSION`` — the only accepted snapshot schema identifier.
-- ``Node`` — a membrane, file, class or function with metrics and status strip.
+- ``Node`` — a membrane, file, class or function with metrics and status strip;
+  ``tags`` is the viewer's rolled-up view and ``local_tags`` the node's own evidence.
 - ``Edge`` — an interaction between two nodes with one or more visualization tracks;
   ``names`` carries the imported symbols of one import statement, canonicalized for
   a stable JSON round-trip and empty for non-import edges or legacy snapshots.
@@ -104,7 +105,13 @@ class StatusStrip:
 
 @dataclass(frozen=True, slots=True)
 class Node:
-    """A container or leaf in the membrane hierarchy."""
+    """A container or leaf in the membrane hierarchy.
+
+    ``tags`` is what the viewer displays: after ``rollup_status`` it is the union
+    of this node and its descendants. ``local_tags`` keeps the evidence recorded
+    on the node itself, so assessment never scores a descendant's tags at an
+    ancestor; it is ``None`` for a node that has not been through the roll-up.
+    """
 
     id: str
     label: str
@@ -115,6 +122,12 @@ class Node:
     tags: frozenset[str] = frozenset()
     metrics: Metrics = field(default_factory=Metrics)
     status: StatusStrip = field(default_factory=StatusStrip)
+    local_tags: frozenset[str] | None = None
+
+    @property
+    def own_tags(self) -> frozenset[str]:
+        """Tags recorded on this node itself; ``tags`` may include rolled-up descendants."""
+        return self.tags if self.local_tags is None else self.local_tags
 
     def __post_init__(self) -> None:
         if not self.id or not self.label:
@@ -208,6 +221,7 @@ def _node_from_dict(raw: dict[str, Any]) -> Node:
         tags=frozenset(raw.get("tags", [])),
         metrics=Metrics(**raw["metrics"]),
         status=_status_from_dict(raw["status"]),
+        local_tags=None if raw.get("local_tags") is None else frozenset(raw["local_tags"]),
     )
 
 

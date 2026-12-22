@@ -544,6 +544,75 @@ def test_compact_assessment_filters_without_reordering() -> None:
     ]
 
 
+def _descends_from(candidate_id: str, ancestor_id: str) -> bool:
+    """True when the node id names a member of the ancestor (symbol or file)."""
+    return candidate_id.startswith(f"{ancestor_id}::") or candidate_id.startswith(f"{ancestor_id}/")
+
+
+def test_labeled_fixture_scores_each_finding_once_at_its_owner(tmp_path: Path) -> None:
+    """Labels for one fixture: true positives stay at their owner, inherited evidence is a negative.
+
+    - one TODO marker yields exactly one SATD candidate (the file that owns the aggregate);
+    - ``bump``'s global-state/tight tags are not inherited by its file or package;
+    - ``swallow``'s exception findings are not duplicated at the file aggregate.
+    """
+    repo = _repo_with(
+        tmp_path,
+        {
+            "pkg/fixture.py": (
+                "COUNTER = 0\n"
+                "\n"
+                "def bump() -> None:\n"
+                "    global COUNTER\n"
+                "    COUNTER += 1\n"
+                "\n"
+                "def swallow() -> None:\n"
+                "    try:\n"
+                "        run()\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "\n"
+                "def todo() -> int:\n"
+                "    # TODO: exactly one marker\n"
+                "    return 1\n"
+            ),
+        },
+    )
+
+    default = assess_repo(repo)
+    by_id = {candidate.node_id: candidate for candidate in default.candidates}
+    assert all(candidate.kind == "symbol" for candidate in default.candidates)
+    assert set(by_id) == {"pkg/fixture.py::bump", "pkg/fixture.py::swallow"}
+    assert Antipattern.GLOBAL_STATE in by_id["pkg/fixture.py::bump"].antipatterns
+    assert Antipattern.EXCEPTION_SWALLOW in by_id["pkg/fixture.py::swallow"].antipatterns
+
+    with_files = assess_repo(repo, include_files=True)
+    file_candidate = next(candidate for candidate in with_files.candidates if candidate.node_id == "pkg/fixture.py")
+    # Only the file's own evidence: no inherited global-state/tight tags, no symbol aggregate.
+    assert set(file_candidate.antipatterns) == {Antipattern.SATD_DEBT}
+
+    satd_candidates = [c for c in with_files.candidates if Antipattern.SATD_DEBT in c.antipatterns]
+    assert [candidate.node_id for candidate in satd_candidates] == ["pkg/fixture.py"]
+
+    swallow_candidates = [c for c in with_files.candidates if Antipattern.EXCEPTION_SWALLOW in c.antipatterns]
+    assert [candidate.node_id for candidate in swallow_candidates] == ["pkg/fixture.py::swallow"]
+
+    for candidate in with_files.candidates:
+        for other in with_files.candidates:
+            if candidate is other or not _descends_from(other.node_id, candidate.node_id):
+                continue
+            assert not set(candidate.antipatterns) < set(other.antipatterns), (candidate.node_id, other.node_id)
+
+
+def test_assessment_cache_separates_the_file_scope(tmp_path: Path) -> None:
+    repo = _committed_repo_with(tmp_path, {"pkg/core.py": "def f() -> int:\n    # TODO: one\n    return 1\n"})
+    cache = ArtifactCache(tmp_path / "cache")
+    assess_repo(repo, cache=cache)
+    hits = cache.stats().get("assessment", 0)
+    assess_repo(repo, include_files=True, cache=cache)
+    assert cache.stats().get("assessment", 0) == hits
+
+
 def test_compact_fleet_assessment_trims_each_tier_list() -> None:
     payload = {
         "top_tier_a_candidates": [{"node_id": f"a{i}"} for i in range(3)],
