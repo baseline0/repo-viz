@@ -41,6 +41,28 @@ def test_edge_rejects_self_reference_and_empty_tracks() -> None:
         Edge(source="a", target="b", kind=EdgeKind.CALL, tracks=frozenset())
 
 
+def test_edge_names_are_canonicalized_and_default_empty() -> None:
+    assert Edge(source="a", target="b", kind=EdgeKind.IMPORT).names == ()
+    edge = Edge(source="a", target="b", kind=EdgeKind.IMPORT, names=("b", "a", "a"))
+    assert edge.names == ("a", "b")
+    with pytest.raises(ValueError, match="names"):
+        Edge(source="a", target="b", kind=EdgeKind.IMPORT, names=("",))
+
+
+def test_edge_names_round_trip_and_legacy_edges_still_load() -> None:
+    node = Node(id="a", label="a", kind=NodeKind.MEMBRANE, parent=".")
+    peer = Node(id="b", label="b", kind=NodeKind.MEMBRANE, parent=".")
+    edge = Edge(source="a", target="b", kind=EdgeKind.IMPORT, names=("Engine", "Router"))
+    snapshot = GraphSnapshot("r", "sha", "now", (node, peer), (edge,), ())
+    payload = snapshot.to_dict()
+    assert payload["edges"][0]["names"] == ["Engine", "Router"]
+    assert GraphSnapshot.from_dict(payload).edges[0].names == ("Engine", "Router")
+
+    legacy = dict(payload)
+    legacy["edges"] = [{key: value for key, value in payload["edges"][0].items() if key != "names"}]
+    assert GraphSnapshot.from_dict(legacy).edges[0].names == ()
+
+
 def test_snapshot_rejects_duplicate_ids_and_dangling_edges() -> None:
     node = Node(id="a", label="a", kind=NodeKind.MEMBRANE, parent=".")
     with pytest.raises(ValueError, match="duplicate"):

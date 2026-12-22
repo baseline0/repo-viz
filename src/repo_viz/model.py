@@ -4,7 +4,9 @@
 
 - ``SCHEMA_VERSION`` — the only accepted snapshot schema identifier.
 - ``Node`` — a membrane, file, class or function with metrics and status strip.
-- ``Edge`` — an interaction between two nodes with one or more visualization tracks.
+- ``Edge`` — an interaction between two nodes with one or more visualization tracks;
+  ``names`` carries the imported symbols of one import statement, canonicalized for
+  a stable JSON round-trip and empty for non-import edges or legacy snapshots.
 - ``Port`` — an aggregated boundary crossing on a specific membrane wall.
 - ``GraphSnapshot`` — the immutable, regenerated artifact consumed by the viewer.
 """
@@ -125,7 +127,12 @@ class Node:
 
 @dataclass(frozen=True, slots=True)
 class Edge:
-    """An interaction; ``tracks`` is a set because a DB call is both data and security."""
+    """An interaction; ``tracks`` is a set because a DB call is both data and security.
+
+    ``names`` is the set of symbols imported by one import statement, stored as a
+    sorted, de-duplicated tuple so serialization is deterministic. It is empty for
+    every other edge kind and for snapshots written before the field existed.
+    """
 
     source: str
     target: str
@@ -133,6 +140,7 @@ class Edge:
     tracks: frozenset[Track] = frozenset({Track.CONTROL})
     weight: int = 1
     line: int = 0
+    names: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.source == self.target:
@@ -141,6 +149,9 @@ class Edge:
             raise ValueError("weight must be non-negative")
         if not self.tracks:
             raise ValueError("an edge must have at least one track")
+        if any(not name for name in self.names):
+            raise ValueError("edge names must be non-empty")
+        object.__setattr__(self, "names", tuple(sorted(set(self.names))))
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,7 +212,7 @@ def _node_from_dict(raw: dict[str, Any]) -> Node:
 
 
 def _edge_from_dict(raw: dict[str, Any]) -> Edge:
-    """Rebuild one edge with its enum-valued kind and tracks."""
+    """Rebuild one edge with its enum-valued kind, tracks and optional names."""
     return Edge(
         source=raw["source"],
         target=raw["target"],
@@ -209,6 +220,7 @@ def _edge_from_dict(raw: dict[str, Any]) -> Edge:
         tracks=frozenset(Track(item) for item in raw["tracks"]),
         weight=raw["weight"],
         line=raw.get("line", 0),
+        names=tuple(raw.get("names", ())),
     )
 
 

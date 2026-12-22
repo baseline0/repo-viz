@@ -7,6 +7,9 @@ higher is better, a value at or below the low/high break-even takes the worse st
 
 - ``security`` / ``boundary`` — qualitative tag-based evaluators.
 - ``complexity`` / ``churn`` — quantitative threshold evaluators.
+- ``coupling`` — fan-in plus fan-out; the optional ``public_symbols`` /
+  ``private_symbols`` producer distinguishes an ordinary import from a reach
+  into another module's internals (private imports set a partial floor).
 - ``hygiene`` / ``sentinel`` — typing and structural-smell evaluators.
 - ``coverage`` — optional evaluator; returns ``na`` unless coverage data is supplied.
 - ``_node_path`` / ``_produced`` — resolve a symbol to its enclosing file for
@@ -191,15 +194,21 @@ def churn(node: Node, context: EvaluationContext) -> Evaluation:
 
 
 def coupling(node: Node, context: EvaluationContext) -> Evaluation:
-    """Fan-in plus fan-out; structural design metrics dominate degradation studies."""
+    """Fan-in plus fan-out; private imports tighten the signal beyond the fan count."""
     produced = _produced(context, "coupling", node)
     value = produced if produced is not None else node.metrics.fan_in + node.metrics.fan_out
-    if value <= 0:
+    public = _produced(context, "public_symbols", node)
+    private = _produced(context, "private_symbols", node)
+    if value <= 0 and not private:
         return Evaluation(State.NA, 0, "no coupling evidence")
     if value >= _threshold(context, "violation", _COUPLING_VIOLATION):
         return Evaluation(State.VIOLATION, value, "high coupling")
     if value >= _threshold(context, "partial", _COUPLING_PARTIAL):
         return Evaluation(State.PARTIAL, value, "elevated coupling")
+    if private:
+        return Evaluation(State.PARTIAL, value, f"{int(private)} private symbol imports")
+    if public:
+        return Evaluation(State.VERIFIED, value, f"{int(public)} public symbol imports")
     return Evaluation(State.VERIFIED, value, "coupling within budget")
 
 

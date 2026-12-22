@@ -5,6 +5,9 @@
 - ``parse_source`` — pure entry point; takes source text, never touches the filesystem.
 - ``ParseResult`` — symbol nodes plus leaf edges for one module.
 - ``resolve_from`` — Python relative-import resolution against the containing package.
+- ``_Collector._import_edge`` — one import edge per (module, line); a ``from x import
+  a, b, c`` statement carries all aliases in ``Edge.names`` instead of repeating an
+  identical edge, while weight stays one per edge.
 - ``_function_tags`` / ``_class_tags`` — structural tags, including the ``role:`` tag
   from ``repo_viz.roles`` (a role describes participation; it never suppresses a finding).
 """
@@ -13,7 +16,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from repo_viz.classify import classify_call, is_ingress_decorator
 from repo_viz.metrics import cognitive_complexity, cyclomatic, is_untyped, loc
@@ -249,6 +252,7 @@ class _Collector(ast.NodeVisitor):
         self.symbol_ids: set[str] = set()
         self.node_ids: dict[int, str] = {}
         self.scopes: list[str] = []
+        self._import_edges: dict[tuple[str, int], int] = {}
 
     @property
     def scope(self) -> str:
@@ -347,12 +351,22 @@ class _Collector(ast.NodeVisitor):
         module = resolve_from(node.module, node.level, self.package_parts)
         for alias in node.names:
             self.aliases[alias.asname or alias.name] = module
-            self._import_edge(module, node.lineno)
+        self._import_edge(module, node.lineno, tuple(alias.name for alias in node.names))
         self.generic_visit(node)
 
-    def _import_edge(self, dotted: str, line: int) -> None:
+    def _import_edge(self, dotted: str, line: int, names: tuple[str, ...] = ()) -> None:
+        """Record one import edge per (module, line), merging names from every statement.
+
+        ``weight`` stays at the default of one: consolidating aliases changes how many
+        edges exist, never what a single edge's weight means.
+        """
         target = self.known_modules.get(dotted)
-        if target is not None and target != self.module_id:
+        if target is None or target == self.module_id:
+            return
+        key = (target, line)
+        index = self._import_edges.get(key)
+        if index is None:
+            self._import_edges[key] = len(self.edges)
             self.edges.append(
                 Edge(
                     source=self.module_id,
@@ -360,8 +374,12 @@ class _Collector(ast.NodeVisitor):
                     kind=EdgeKind.IMPORT,
                     tracks=frozenset({Track.CONTROL}),
                     line=line,
+                    names=names,
                 )
             )
+            return
+        existing = self.edges[index]
+        self.edges[index] = replace(existing, names=existing.names + names)
 
     def visit_Call(self, node: ast.Call) -> None:
         dotted = _resolve_call(self, node.func)

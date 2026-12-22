@@ -61,7 +61,12 @@
           "kind": { "enum": ["aggregate", "import", "call", "inherit", "http", "event", "db", "secret", "exec"] },
           "tracks": { "type": "array", "items": { "enum": ["data", "control", "security"] }, "minItems": 1 },
           "weight": { "type": "integer", "minimum": 0 },
-          "line": { "type": "integer", "minimum": 0 }
+          "line": { "type": "integer", "minimum": 0 },
+          "names": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "description": "Imported symbol names carried by one import edge; absent or empty on legacy snapshots and non-import edges."
+          }
         }
       }
     },

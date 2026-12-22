@@ -43,6 +43,40 @@ class Child(Engine):
     assert any(edge.target == EXTERNAL_ID for edge in parsed.edges)
 
 
+def test_parser_consolidates_one_import_edge_per_statement() -> None:
+    source = """\
+from pkg.core import Router, Engine as E, _hidden
+from pkg.core import Helper
+"""
+    parsed = parse_source(
+        source,
+        module_id="pkg/api.py",
+        package_parts=("pkg",),
+        known_modules={"pkg.core": "pkg/core.py"},
+    )
+    imports = [edge for edge in parsed.edges if edge.kind is EdgeKind.IMPORT]
+    assert len(imports) == 2
+    first, second = imports
+    assert first.target == "pkg/core.py"
+    assert first.names == ("Engine", "Router", "_hidden")
+    assert first.weight == 1
+    assert first.line == 1
+    assert second.names == ("Helper",)
+    assert second.line == 2
+
+
+def test_parser_merges_imports_resolving_to_the_same_module_and_line() -> None:
+    parsed = parse_source(
+        "from pkg.core import A; from pkg.core import B\n",
+        module_id="pkg/api.py",
+        package_parts=("pkg",),
+        known_modules={"pkg.core": "pkg/core.py"},
+    )
+    imports = [edge for edge in parsed.edges if edge.kind is EdgeKind.IMPORT]
+    assert len(imports) == 1
+    assert imports[0].names == ("A", "B")
+
+
 def test_ingress_decorator_marks_receptor() -> None:
     source = """\
 from fastapi import FastAPI

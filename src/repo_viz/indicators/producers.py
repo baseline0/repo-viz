@@ -9,6 +9,10 @@
   owning node id, not just the enclosing file.
 - ``count_exception_swallow`` / ``locate_exception_swallow`` — file aggregates
   plus one entry per owning symbol, so a handler is not stamped on its siblings.
+- ``symbol_visibility_from_source`` / ``symbol_visibility_counts`` — imported
+  symbol names split into public and private (a leading underscore is private),
+  exposed as ``public_symbols`` / ``private_symbols`` so coupling can tell an
+  ordinary public import from a reach into another module's internals.
 - ``collect_values`` — merge every producer's map for one checkout; with an
   ``ArtifactCache`` each file's slices are keyed by its content digest and reused
   across runs, while the repository-wide co-change map is recomputed.
@@ -267,7 +271,52 @@ def blocking_persistence_values(repo_root: Path, rel_paths: Iterable[str]) -> tu
     return counts, locators
 
 
-_PER_FILE_VALUES_SCHEMA = "repo-viz/producer-values@1"
+_PER_FILE_VALUES_SCHEMA = "repo-viz/producer-values@2"
+
+
+def symbol_visibility_from_source(source: str) -> tuple[int, int]:
+    """Count imported public and private symbol names; a leading underscore is private.
+
+    ``from x import a, _b`` contributes one public and one private name. For a
+    plain ``import pkg.mod`` the final module component is the imported name.
+    A wildcard import names no symbol and is ignored.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return 0, 0
+    public = private = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            imported = [alias.name for alias in node.names]
+        elif isinstance(node, ast.Import):
+            imported = [alias.name.rsplit(".", 1)[-1] for alias in node.names]
+        else:
+            continue
+        for name in imported:
+            if name == "*":
+                continue
+            if name.startswith("_"):
+                private += 1
+            else:
+                public += 1
+    return public, private
+
+
+def symbol_visibility_counts(repo_root: Path, rel_paths: Iterable[str]) -> dict[str, dict[str, float | str]]:
+    """Public and private imported-symbol counts per file, keyed for coupling.
+
+    Both keys are recorded together whenever a file imports anything, so a zero is
+    an observed zero rather than a missing producer.
+    """
+    result: dict[str, dict[str, float | str]] = {"public_symbols": {}, "private_symbols": {}}
+    for rel_path in rel_paths:
+        source = (repo_root / rel_path).read_text(encoding="utf-8", errors="ignore")
+        public, private = symbol_visibility_from_source(source)
+        if public or private:
+            result["public_symbols"][rel_path] = float(public)
+            result["private_symbols"][rel_path] = float(private)
+    return result
 
 
 def _file_value_slices(repo_root: Path, rel_path: str) -> dict[str, dict[str, float | str]]:
@@ -285,6 +334,7 @@ def _file_value_slices(repo_root: Path, rel_path: str) -> dict[str, dict[str, fl
         "test_smell_locators": dict(locate_test_smells(repo_root, [rel_path])),
         "exception_swallow": dict(count_exception_swallow(repo_root, [rel_path])),
         "exception_swallow_locators": dict(locate_exception_swallow(repo_root, [rel_path])),
+        **symbol_visibility_counts(repo_root, [rel_path]),
     }
 
 
@@ -310,6 +360,8 @@ def collect_values(
         "test_smell_locators": {},
         "exception_swallow": {},
         "exception_swallow_locators": {},
+        "public_symbols": {},
+        "private_symbols": {},
     }
     for rel_path in paths:
         slices: dict[str, dict[str, float | str]] | None = None

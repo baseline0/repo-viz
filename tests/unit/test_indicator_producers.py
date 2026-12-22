@@ -5,7 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 
 from repo_viz.indicators.builtin import hotspot, satd
-from repo_viz.indicators.producers import coverage_from_json, satd_from_source
+from repo_viz.indicators.producers import (
+    collect_values,
+    coverage_from_json,
+    satd_from_source,
+    symbol_visibility_from_source,
+)
 from repo_viz.indicators.spec import EvaluationContext, State
 from repo_viz.model import GraphSnapshot, Metrics, Node, NodeKind
 
@@ -28,6 +33,29 @@ def f() -> None:  # HACK and XXX
     pass
 """
     assert satd_from_source(source) == 3
+
+
+def test_symbol_visibility_counts_public_and_private_imports(tmp_path: Path) -> None:
+    source = """\
+from pkg.api import thing, _hidden
+import pkg._internal
+from pkg.core import *
+"""
+    assert symbol_visibility_from_source(source) == (1, 2)
+    module = tmp_path / "pkg" / "a.py"
+    module.parent.mkdir()
+    module.write_text(source, encoding="utf-8")
+    values = collect_values(tmp_path, ["pkg/a.py"])
+    assert values["public_symbols"] == {"pkg/a.py": 1.0}
+    assert values["private_symbols"] == {"pkg/a.py": 2.0}
+
+
+def test_symbol_visibility_records_observed_zero(tmp_path: Path) -> None:
+    module = tmp_path / "b.py"
+    module.write_text("from pkg.api import thing\n", encoding="utf-8")
+    values = collect_values(tmp_path, ["b.py"])
+    assert values["public_symbols"] == {"b.py": 1.0}
+    assert values["private_symbols"] == {"b.py": 0.0}
 
 
 def test_symbols_inherit_file_churn_for_hotspot() -> None:

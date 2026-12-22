@@ -98,6 +98,16 @@ def test_producer_values_and_context_thresholds() -> None:
     assert code_health(node, _context(values={"code_health": {"pkg/file.py": 7.5}})).state is State.VERIFIED
 
 
+def test_coupling_distinguishes_public_from_private_imports() -> None:
+    node = _node(metrics=Metrics(fan_in=1, fan_out=1))
+    public = _context(values={"public_symbols": {"pkg/file.py": 3}, "private_symbols": {"pkg/file.py": 0}})
+    assert coupling(node, public).state is State.VERIFIED
+    private = _context(values={"public_symbols": {"pkg/file.py": 3}, "private_symbols": {"pkg/file.py": 1}})
+    result = coupling(node, private)
+    assert result.state is State.PARTIAL
+    assert "private" in str(result.evidence)
+
+
 def test_structural_slots_use_fan_and_churn() -> None:
     node = _node(metrics=Metrics(fan_in=15, fan_out=8, churn_30d=2))
     assert coupling(node, _context()).state is State.VIOLATION
