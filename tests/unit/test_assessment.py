@@ -29,7 +29,10 @@ from repo_viz.assessment import (
     compute_squeeze_breakdown,
     detect_antipatterns,
     is_coupling_hub,
+    is_metric_only_candidate,
     is_test_path,
+    roi_percentile,
+    structural_weight,
     write_assessment,
     write_csv_ledger,
 )
@@ -38,7 +41,7 @@ from repo_viz.baseline import BaselineEntry, FalsePositiveBaseline, load_baselin
 from repo_viz.cache import ArtifactCache
 from repo_viz.discovery import list_python_files
 from repo_viz.indicators.producers import collect_values
-from repo_viz.indicators.spec import State
+from repo_viz.indicators.spec import State, load_config
 from repo_viz.model import Metrics, Node, NodeKind
 from repo_viz.roles import NodeRole
 
@@ -628,3 +631,214 @@ def test_compact_fleet_assessment_trims_each_tier_list() -> None:
     assert summary["top_tier_a_candidates"] == []
     assert summary["top_tier_b_candidates"] == []
     assert summary["repo_summaries"] == [{"repo": "r"}]
+
+
+def _finding(indicator_id: str, state: State) -> AuditFinding:
+    return AuditFinding(
+        indicator_id=indicator_id,
+        state=state,
+        severity="high" if state is State.VIOLATION else "medium",
+        value=None,
+        evidence="",
+        action="",
+    )
+
+
+def test_structural_weight_table_is_explicit_ordered_and_complete() -> None:
+    """Every configured indicator has both weights, and partial is always below violation."""
+    config = load_config(DEFAULT_INDICATOR_CONFIG)
+    for indicator in config.indicators:
+        partial = structural_weight(indicator.id, State.PARTIAL)
+        violation = structural_weight(indicator.id, State.VIOLATION)
+        assert partial < violation, indicator.id
+
+    # Metric-only threshold crossings must stay below the weakest code-evidence weight.
+    for metric_indicator in ("complexity", "churn", "coupling", "hotspot", "cognitive_friction"):
+        assert structural_weight(metric_indicator, State.VIOLATION) < structural_weight("satd", State.VIOLATION)
+        assert structural_weight(metric_indicator, State.VIOLATION) < structural_weight("boundary", State.PARTIAL)
+
+    # An unknown indicator falls back to a conservative weight instead of the old flat 10.
+    assert structural_weight("brand_new_indicator", State.VIOLATION) == 2.0
+
+
+def test_finding_points_are_severity_aware() -> None:
+    assert structural_weight("boundary", State.PARTIAL) < structural_weight("boundary", State.VIOLATION)
+    assert structural_weight("sentinel", State.PARTIAL) < structural_weight("sentinel", State.VIOLATION)
+    assert structural_weight("security", State.PARTIAL) < structural_weight("security", State.VIOLATION)
+
+    metrics = Metrics(cognitive_complexity=2)
+    partial = compute_squeeze([_finding("boundary", State.PARTIAL)], metrics)
+    violation = compute_squeeze([_finding("boundary", State.VIOLATION)], metrics)
+    assert partial < violation
+
+
+def test_metric_only_candidates_are_recognized_from_their_whole_signal() -> None:
+    metric_findings = [_finding("complexity", State.VIOLATION), _finding("hotspot", State.PARTIAL)]
+    assert is_metric_only_candidate(metric_findings, [Antipattern.GOD_COMPONENT, Antipattern.COGNITIVE_HOTSPOT])
+    assert not is_metric_only_candidate(metric_findings, [Antipattern.HYGIENE_ROT])
+    assert not is_metric_only_candidate(
+        [*metric_findings, _finding("exception_swallow", State.VIOLATION)],
+        [Antipattern.GOD_COMPONENT],
+    )
+
+
+def test_metric_only_candidates_are_capped_at_tier_c_or_d() -> None:
+    strong_scores = {
+        "squeeze": 45.0,
+        "structural_squeeze": 30.0,
+        "change_cost": 2.0,
+        "blast_radius": 2.0,
+        "roi": 112.5,
+        "antipatterns": [Antipattern.COGNITIVE_HOTSPOT],
+    }
+    assert assign_tier(**strong_scores, roi_percentile=100.0, metric_only=True) is RefactorTier.TIER_C
+    assert (
+        assign_tier(**{**strong_scores, "structural_squeeze": 4.0}, roi_percentile=100.0, metric_only=True)
+        is RefactorTier.TIER_D
+    )
+
+
+def test_tier_a_requires_an_antipattern_and_a_top_quartile_roi() -> None:
+    scores = {
+        "squeeze": 45.0,
+        "structural_squeeze": 45.0,
+        "change_cost": 2.0,
+        "blast_radius": 2.0,
+        "roi": 112.5,
+    }
+    # Same strong scores: no antipattern -> never Tier A.
+    assert assign_tier(**scores, antipatterns=[], roi_percentile=100.0) is not RefactorTier.TIER_A
+    # One antipattern but a middling ROI percentile -> not Tier A.
+    assert (
+        assign_tier(**scores, antipatterns=[Antipattern.BOUNDARY_LEAK], roi_percentile=50.0) is not RefactorTier.TIER_A
+    )
+    # Both gates satisfied -> Tier A.
+    assert assign_tier(**scores, antipatterns=[Antipattern.BOUNDARY_LEAK], roi_percentile=75.0) is RefactorTier.TIER_A
+
+
+def test_roi_percentile_is_the_share_at_or_below_the_value() -> None:
+    population = [10.0, 20.0, 30.0, 40.0]
+    assert roi_percentile(10.0, population) == 25.0
+    assert roi_percentile(25.0, population) == 50.0
+    assert roi_percentile(40.0, population) == 100.0
+    assert roi_percentile(40.0, []) == 100.0
+    assert roi_percentile(40.0, [40.0]) == 100.0
+
+
+def _labeled_score(
+    findings: list[AuditFinding],
+    metrics: Metrics,
+) -> tuple[float, float, float, float, tuple[str, ...]]:
+    """Score one labeled sample through the real assessment pipeline functions."""
+    node = Node(
+        id="src/sample.py::sample", label="sample", kind=NodeKind.SYMBOL, parent="src/sample.py", metrics=metrics
+    )
+    antipatterns = detect_antipatterns(node, findings)
+    squeeze, structural, _ = compute_squeeze_breakdown(findings, metrics)
+    cost = compute_change_cost(metrics)
+    blast = compute_blast_radius(node, metrics)
+    return structural, cost, blast, compute_roi(squeeze, cost, blast), antipatterns
+
+
+_LABELED_SAMPLES = [
+    # Actionable: a concrete swallowed-exception defect on a small symbol.
+    ("actionable", [_finding("exception_swallow", State.VIOLATION)], Metrics(loc=20, complexity=3, churn_30d=1)),
+    # Actionable: a boundary violation with contained cost.
+    ("actionable", [_finding("boundary", State.VIOLATION)], Metrics(loc=30, complexity=4, cognitive_complexity=2)),
+    # Not actionable: metric threshold crossings with huge squeeze (promotable under the old rules).
+    (
+        "not-actionable",
+        [
+            _finding("complexity", State.VIOLATION),
+            _finding("hotspot", State.VIOLATION),
+            _finding("cognitive_friction", State.VIOLATION),
+        ],
+        Metrics(loc=3, complexity=20, cognitive_complexity=10, churn_30d=5),
+    ),
+    # Not actionable: hygiene noise only.
+    ("not-actionable", [_finding("hygiene", State.PARTIAL)], Metrics(loc=10)),
+    # Not actionable: one debt marker.
+    ("not-actionable", [_finding("satd", State.PARTIAL)], Metrics(loc=10)),
+    # Not actionable: real defect but a wide blast radius (architectural review, not an agent target).
+    (
+        "not-actionable",
+        [_finding("boundary", State.VIOLATION)],
+        Metrics(loc=400, complexity=80, cognitive_complexity=100, fan_in=30, fan_out=30, churn_30d=10),
+    ),
+]
+
+
+def _tiered_samples(
+    samples: list[tuple[str, list[AuditFinding], Metrics]],
+) -> list[dict[str, object]]:
+    """Score labeled samples and assign tiers with the real population percentile."""
+    records = []
+    for label, findings, metrics in samples:
+        structural, cost, blast, roi, antipatterns = _labeled_score(findings, metrics)
+        records.append(
+            {
+                "label": label,
+                "findings": findings,
+                "structural": structural,
+                "cost": cost,
+                "blast": blast,
+                "roi": roi,
+                "antipatterns": antipatterns,
+            }
+        )
+    population = [float(record["roi"]) for record in records]
+    for record in records:
+        record["tier"] = assign_tier(
+            squeeze=float(record["structural"]),
+            structural_squeeze=float(record["structural"]),
+            change_cost=float(record["cost"]),
+            blast_radius=float(record["blast"]),
+            roi=float(record["roi"]),
+            antipatterns=record["antipatterns"],  # type: ignore[arg-type]
+            roi_percentile=roi_percentile(float(record["roi"]), population),
+            metric_only=is_metric_only_candidate(record["findings"], record["antipatterns"]),  # type: ignore[arg-type]
+        )
+    return records
+
+
+def test_labeled_fixture_tier_a_precision_is_at_least_half() -> None:
+    """A labeled sample: every Tier A must be an actionable label, and precision >= 50%."""
+    records = _tiered_samples(_LABELED_SAMPLES)
+    tier_a = [record["label"] for record in records if record["tier"] is RefactorTier.TIER_A]
+    assert tier_a, "the fixture must exercise at least one Tier A candidate"
+    precision = sum(1 for label in tier_a if label == "actionable") / len(tier_a)
+    assert precision >= 0.5, [(r["label"], r["tier"]) for r in records]
+
+    # The metric-noise sample would pass the old score-only Tier A thresholds...
+    metric_noise = records[2]
+    assert (
+        float(metric_noise["structural"]) >= 18.0
+        and float(metric_noise["cost"]) <= 6.0
+        and float(metric_noise["blast"]) <= 4.0
+        and float(metric_noise["roi"]) >= 20.0
+    )
+    # ...but the metric-only cap keeps it out of Tier A.
+    assert metric_noise["tier"] is not RefactorTier.TIER_A
+
+
+def test_repo_assessment_never_promotes_a_candidate_without_an_antipattern(tmp_path: Path) -> None:
+    repo = _repo_with(
+        tmp_path,
+        {
+            "pkg/core.py": (
+                "def busy(a, b):\n"
+                "    total = 0\n"
+                "    for item in range(a):\n"
+                "        if item % 2:\n"
+                "            total += item\n"
+                "        elif item % 3:\n"
+                "            total -= item\n"
+                "        else:\n"
+                "            total += b\n"
+                "    return total\n"
+            ),
+        },
+    )
+    assessment = assess_repo(repo)
+    assert assessment.candidates
+    assert all(candidate.antipatterns for candidate in assessment.candidates if candidate.tier is RefactorTier.TIER_A)

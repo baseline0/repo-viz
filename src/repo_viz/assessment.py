@@ -7,7 +7,15 @@
 - ``compute_lift`` — combined effort index (change_cost + blast_radius).
 - ``compute_squeeze_breakdown`` — separate structural debt from capped hygiene noise.
 - ``compute_roi`` — calculate ROI = squeeze / (change_cost + blast_radius) * 10.
-- ``assign_tier`` — classify candidates into Tier A/B/C/D actionability buckets.
+- ``assign_tier`` — classify candidates into Tier A/B/C/D actionability buckets;
+  Tier A needs a named antipattern and a top-quartile ROI percentile, and a
+  metric-only candidate never ranks above Tier C.
+- ``structural_weight`` / ``_finding_points`` — the explicit (indicator, state)
+  weight table; partial is always below violation and metric-only indicators
+  carry low weight because a threshold crossing is weak evidence on its own.
+- ``is_metric_only_candidate`` — a candidate whose whole signal is metric
+  threshold crossings (no code-evidence indicator, no evidence-bearing antipattern).
+- ``roi_percentile`` — share of an origin's candidate population at or below a ROI.
 - ``classify_coupling`` / ``is_coupling_hub`` — split fan-in from fan-out; a hub needs
   both directions high, or high fan-out outside a data model.
 - ``detect_antipatterns`` — classify architectural and code-health smells.
@@ -57,7 +65,7 @@ from repo_viz.constants import CONFIG_DIR
 from repo_viz.discovery import git_output, list_python_files
 from repo_viz.indicators.producers import collect_values
 from repo_viz.indicators.registry import evaluate
-from repo_viz.indicators.spec import EvaluationContext, IndicatorConfig, IndicatorResult, load_config
+from repo_viz.indicators.spec import EvaluationContext, IndicatorConfig, IndicatorResult, State, load_config
 from repo_viz.model import GraphSnapshot, Metrics, Node, NodeKind
 from repo_viz.roles import NodeRole, is_expected_for_role, role_from_tags
 from repo_viz.snapshot import build_snapshot
@@ -155,19 +163,88 @@ def compute_lift(metrics: Metrics) -> float:
     return round(cost + caller_risk, 2)
 
 
+_METRIC_ONLY_INDICATORS = frozenset({"complexity", "churn", "coupling", "hotspot", "cognitive_friction"})
+_METRIC_ONLY_ANTIPATTERNS = frozenset(
+    {Antipattern.GOD_COMPONENT, Antipattern.COGNITIVE_HOTSPOT, Antipattern.COUPLING_HUB}
+)
+
+# One explicit weight per (indicator, state). Partial is always below violation.
+# Code-evidence indicators (a concrete defect in the source) carry the high
+# weights; metric-only indicators are threshold crossings and stay low, so four
+# metric findings on a small function cannot outrank one real structural defect.
+_STRUCTURAL_WEIGHTS: Mapping[tuple[str, State], float] = {
+    # Architectural code evidence.
+    ("boundary", State.VIOLATION): 20.0,
+    ("boundary", State.PARTIAL): 8.0,
+    ("arch_drift", State.VIOLATION): 16.0,
+    ("arch_drift", State.PARTIAL): 6.0,
+    # Concrete defect evidence.
+    ("sentinel", State.VIOLATION): 15.0,
+    ("sentinel", State.PARTIAL): 6.0,
+    ("security", State.VIOLATION): 12.0,
+    ("security", State.PARTIAL): 4.0,
+    ("exception_swallow", State.VIOLATION): 12.0,
+    ("exception_swallow", State.PARTIAL): 4.0,
+    ("blocking_persistence", State.VIOLATION): 12.0,
+    ("blocking_persistence", State.PARTIAL): 4.0,
+    ("test_smells", State.VIOLATION): 8.0,
+    ("test_smells", State.PARTIAL): 3.0,
+    ("satd", State.VIOLATION): 6.0,
+    ("satd", State.PARTIAL): 3.0,
+    ("code_health", State.VIOLATION): 6.0,
+    ("code_health", State.PARTIAL): 3.0,
+    # Weak or history-only signals.
+    ("coverage", State.VIOLATION): 3.0,
+    ("coverage", State.PARTIAL): 1.5,
+    ("cochange", State.VIOLATION): 3.0,
+    ("cochange", State.PARTIAL): 1.5,
+    # Metric-only indicators: threshold crossings, not evidence of a defect.
+    ("complexity", State.VIOLATION): 3.0,
+    ("complexity", State.PARTIAL): 1.5,
+    ("coupling", State.VIOLATION): 3.0,
+    ("coupling", State.PARTIAL): 1.5,
+    ("hotspot", State.VIOLATION): 3.0,
+    ("hotspot", State.PARTIAL): 1.5,
+    ("cognitive_friction", State.VIOLATION): 3.0,
+    ("cognitive_friction", State.PARTIAL): 1.5,
+    ("churn", State.VIOLATION): 2.0,
+    ("churn", State.PARTIAL): 1.0,
+    # Hygiene is separately capped in ``compute_squeeze_breakdown``; the entry
+    # keeps the table exhaustive for every configured indicator.
+    ("hygiene", State.VIOLATION): 2.0,
+    ("hygiene", State.PARTIAL): 1.0,
+}
+_UNKNOWN_INDICATOR_WEIGHT = 2.0  # a new indicator must not outrank the known evidence by default
+_TIER_A_MIN_ROI_PERCENTILE = 75.0
+
+
+def structural_weight(indicator_id: str, state: State) -> float:
+    """Weight for one (indicator, state); unknown indicators stay conservative."""
+    return _STRUCTURAL_WEIGHTS.get((indicator_id, state), _UNKNOWN_INDICATOR_WEIGHT)
+
+
 def _finding_points(finding: AuditFinding) -> float:
-    """Nominal structural points for one non-hygiene finding."""
-    if finding.indicator_id in ("boundary", "arch_drift"):
-        return 20.0 if finding.severity == "high" else 8.0
-    if finding.indicator_id == "sentinel":
-        return 15.0
-    if finding.indicator_id == "coupling":
-        return 10.0
-    if finding.indicator_id == "satd":
-        return 5.0
-    if finding.indicator_id == "security":
-        return 10.0 if finding.severity == "high" else 4.0
-    return 10.0 if finding.severity == "high" else 4.0
+    """Nominal structural points for one non-hygiene finding from the weight table."""
+    return structural_weight(finding.indicator_id, finding.state)
+
+
+def is_metric_only_candidate(findings: Sequence[AuditFinding], antipatterns: Sequence[str]) -> bool:
+    """True when every signal is a metric threshold crossing, not code evidence.
+
+    Such a candidate can still be a hotspot worth a look, but it is not a prime
+    agent target: the tier gate caps it at Tier C or D.
+    """
+    if not set(antipatterns) <= _METRIC_ONLY_ANTIPATTERNS:
+        return False
+    return all(finding.indicator_id in _METRIC_ONLY_INDICATORS for finding in findings)
+
+
+def roi_percentile(value: float, population: Sequence[float]) -> float:
+    """Share of ``population`` at or below ``value``, as a 0-100 percentile rank."""
+    if not population:
+        return 100.0
+    at_or_below = sum(1 for item in population if item <= value)
+    return round(100.0 * at_or_below / len(population), 2)
 
 
 def compute_squeeze_breakdown(
@@ -254,22 +331,36 @@ def assign_tier(
     blast_radius: float,
     roi: float,
     antipatterns: Sequence[str],
+    *,
+    roi_percentile: float = 100.0,
+    metric_only: bool = False,
 ) -> RefactorTier:
-    """Assign candidate to an actionable decision tier."""
+    """Assign candidate to an actionable decision tier.
+
+    Tier A is gated twice beyond the old score thresholds: the candidate must name
+    at least one antipattern and its ROI must sit in the top quartile
+    (``roi_percentile``) of its origin's population. ``metric_only`` candidates
+    are capped at Tier C/D because they carry no code evidence.
+    """
+    # Metric-threshold noise never outranks the hygiene backlog.
+    if metric_only:
+        return RefactorTier.TIER_C if structural_squeeze >= 5.0 else RefactorTier.TIER_D
+
     # If findings are strictly hygiene/satd with minimal structural payoff -> Tier C
     if structural_squeeze <= 5.0 and set(antipatterns).issubset({Antipattern.HYGIENE_ROT, Antipattern.SATD_DEBT}):
         return RefactorTier.TIER_C
-
-    # High payoff with manageable blast radius -> Tier A (Prime agent target)
-    if structural_squeeze >= 18.0 and blast_radius <= 4.0 and change_cost <= 6.0 and roi >= 20.0:
-        return RefactorTier.TIER_A
 
     # High payoff with wide blast radius -> Tier B (Architectural ADR required)
     if structural_squeeze >= 18.0 and blast_radius > 4.0:
         return RefactorTier.TIER_B
 
-    # Moderate ROI with contained blast radius -> Tier A if structural payoff is solid
-    if structural_squeeze >= 12.0 and blast_radius <= 3.0 and roi >= 15.0:
+    # Tier A (prime agent target): a named antipattern, top-quartile ROI, and
+    # contained blast radius with solid structural payoff.
+    prime_target = bool(antipatterns) and roi_percentile >= _TIER_A_MIN_ROI_PERCENTILE
+    if prime_target and (
+        (structural_squeeze >= 18.0 and blast_radius <= 4.0 and change_cost <= 6.0 and roi >= 20.0)
+        or (structural_squeeze >= 12.0 and blast_radius <= 3.0 and roi >= 15.0)
+    ):
         return RefactorTier.TIER_A
 
     # Low payoff or poor ROI -> Tier D (Defer)
@@ -701,6 +792,7 @@ def assess_repo(
         baseline = None
 
     candidates: list[RefactoringCandidate] = []
+    metric_only_by_id: dict[str, bool] = {}
     antipattern_counter: Counter[str] = Counter()
     tier_counter: Counter[str] = Counter()
     origin_counter: Counter[str] = Counter()
@@ -740,11 +832,10 @@ def assess_repo(
         squeeze, struct_sq, hyg_sq = compute_squeeze_breakdown(findings, node.metrics)
         roi = compute_roi(squeeze, change_cost, blast_radius)
         antipatterns = detect_antipatterns(node, findings, role=role)
-        tier = assign_tier(squeeze, struct_sq, change_cost, blast_radius, roi, antipatterns)
+        metric_only = is_metric_only_candidate(findings, antipatterns)
 
         if findings or antipatterns or squeeze > 0:
             degraded_node_ids.add(node.id)
-            tier_counter[tier.value] += 1
             origin_counter[origin.value] += 1
             for ap in antipatterns:
                 antipattern_counter[ap] += 1
@@ -762,7 +853,7 @@ def assess_repo(
                     structural_squeeze=struct_sq,
                     hygiene_squeeze=hyg_sq,
                     roi=roi,
-                    tier=tier,
+                    tier=RefactorTier.TIER_D,  # provisional; the percentile pass assigns the real tier
                     antipatterns=antipatterns,
                     suggested_actions=report.suggested_actions,
                     findings_count=len(findings),
@@ -776,6 +867,28 @@ def assess_repo(
                     expected_squeeze=expected_squeeze,
                 )
             )
+            metric_only_by_id[node.id] = metric_only
+
+    # Tier the population only after every candidate has a ROI: the Tier A gate
+    # needs each candidate's percentile within its own origin (source or test).
+    roi_population: dict[str, list[float]] = defaultdict(list)
+    for candidate in candidates:
+        roi_population[candidate.origin].append(candidate.roi)
+    tiered: list[RefactoringCandidate] = []
+    for candidate in candidates:
+        tier = assign_tier(
+            candidate.squeeze,
+            candidate.structural_squeeze,
+            candidate.change_cost,
+            candidate.blast_radius,
+            candidate.roi,
+            candidate.antipatterns,
+            roi_percentile=roi_percentile(candidate.roi, roi_population[candidate.origin]),
+            metric_only=metric_only_by_id[candidate.node_id],
+        )
+        tier_counter[tier.value] += 1
+        tiered.append(replace(candidate, tier=tier))
+    candidates = tiered
 
     baseline_report: dict[str, Any] = {}
     if baseline is not None:
