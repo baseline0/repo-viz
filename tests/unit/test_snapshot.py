@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from repo_viz.model import SCHEMA_VERSION
+from repo_viz.model import SCHEMA_VERSION, EdgeKind
 from repo_viz.snapshot import build_snapshot, build_snapshot_from_sources, churn_counts
 
 SOURCES = {
@@ -96,3 +96,75 @@ def test_churn_sums_workspace_checkouts_under_their_names(tmp_path: Path) -> Non
         (checkout / "mod.py").write_text("x = 1\n", encoding="utf-8")
         _commit(checkout)
     assert churn_counts(workspace, days=30) == {"alpha/mod.py": 1, "beta/mod.py": 1}
+
+
+SYMBOL_SOURCES = {
+    "pkg/core.py": """\
+class Engine:
+    def start(self) -> None:
+        pass
+
+def helper() -> None:
+    pass
+""",
+    "pkg/missing.py": "class Ghost:\n    pass\n",
+    "pkg/api.py": """\
+import importlib
+from typing import TYPE_CHECKING
+
+from pkg.core import Engine, helper
+
+if TYPE_CHECKING:
+    from pkg.missing import Ghost
+
+def forward():
+    later()
+
+def later():
+    helper()
+
+class Child(Engine):
+    def run(self):
+        self.start()
+        super().start()
+        self.helper()
+
+    def helper(self):
+        pass
+
+def dynamic():
+    importlib.import_module("pkg.core")
+
+def ghost():
+    Ghost()
+""",
+}
+
+
+def test_symbol_fixture_keeps_existing_call_edges_and_adds_symbol_targets() -> None:
+    # Before symbol resolution this fixture had two call edges: later -> pkg/core.py
+    # and the TYPE_CHECKING-imported ghost -> pkg/missing.py. Both old targets stay
+    # reachable, the first now lands on the defining symbol, and the false one is gone.
+    snapshot = build_snapshot_from_sources(SYMBOL_SOURCES)
+    calls = [edge for edge in snapshot.edges if edge.kind is EdgeKind.CALL]
+    imports = [edge for edge in snapshot.edges if edge.kind is EdgeKind.IMPORT]
+
+    assert len(calls) == 5
+    assert ("pkg/api.py::later", "pkg/core.py::helper") in {(edge.source, edge.target) for edge in calls}
+    assert [edge.target for edge in calls].count("pkg/core.py::Engine::start") == 2
+    assert ("pkg/api.py::forward", "pkg/api.py::later") in {(edge.source, edge.target) for edge in calls}
+    assert ("pkg/api.py::Child::run", "pkg/api.py::Child::helper") in {(edge.source, edge.target) for edge in calls}
+
+    # TYPE_CHECKING hides the annotation-only import; the dynamic import is real.
+    assert not any(edge.target == "pkg/missing.py" for edge in imports)
+    assert [edge.target for edge in imports].count("pkg/core.py") == 2
+
+
+def test_attribute_call_on_imported_module_resolves_to_symbol() -> None:
+    sources = {
+        "pkg/other.py": "def thing() -> None:\n    pass\n",
+        "pkg/api.py": "import pkg.other as other\n\ndef call():\n    other.thing()\n",
+    }
+    snapshot = build_snapshot_from_sources(sources)
+    call = next(edge for edge in snapshot.edges if edge.kind is EdgeKind.CALL)
+    assert (call.source, call.target) == ("pkg/api.py::call", "pkg/other.py::thing")

@@ -7,6 +7,10 @@ from repo_viz.model import EdgeKind, NodeKind
 from repo_viz.parsers.python_ast import EXTERNAL_ID, parse_source, resolve_from
 
 
+def _edges(parsed, kind):
+    return [edge for edge in parsed.edges if edge.kind is kind]
+
+
 def test_relative_import_resolution() -> None:
     assert resolve_from("core", 1, ("src", "pkg")) == "src.pkg.core"
     assert resolve_from("core", 2, ("src", "pkg")) == "src.core"
@@ -342,3 +346,146 @@ def test_store():
     function = _symbol(parsed, "tests/unit/test_store.py::test_store")
     assert "uninjected_dependency" not in function.tags
     assert "tight_coupling" not in function.tags
+
+
+def test_forward_reference_resolves_after_full_collection() -> None:
+    source = """\
+def caller():
+    callee()
+
+def callee():
+    pass
+"""
+    parsed = parse_source(source, module_id="m.py")
+    calls = _edges(parsed, EdgeKind.CALL)
+    assert [(edge.source, edge.target) for edge in calls] == [("m.py::caller", "m.py::callee")]
+
+
+def test_self_cls_and_super_calls_resolve_through_the_class_index() -> None:
+    source = """\
+class Base:
+    def inherited(self):
+        pass
+
+class Child(Base):
+    def run(self):
+        self.inherited()
+        super().inherited()
+        self.helper()
+
+    @classmethod
+    def build(cls):
+        cls.helper()
+
+    def helper(self):
+        pass
+"""
+    parsed = parse_source(source, module_id="m.py")
+    calls = [(edge.source, edge.target) for edge in _edges(parsed, EdgeKind.CALL)]
+    assert ("m.py::Child::run", "m.py::Base::inherited") in calls
+    assert calls.count(("m.py::Child::run", "m.py::Base::inherited")) == 2
+    assert ("m.py::Child::run", "m.py::Child::helper") in calls
+    assert ("m.py::Child::build", "m.py::Child::helper") in calls
+
+
+def test_recursive_self_call_stays_a_self_loop_and_is_not_an_edge() -> None:
+    source = """\
+class Node:
+    def walk(self):
+        self.walk()
+"""
+    parsed = parse_source(source, module_id="m.py")
+    assert _edges(parsed, EdgeKind.CALL) == []
+
+
+def test_type_checking_imports_do_not_create_runtime_import_edges() -> None:
+    source = """\
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pkg.other import Thing
+
+from pkg.other import Runtime
+"""
+    parsed = parse_source(
+        source,
+        module_id="pkg/api.py",
+        package_parts=("pkg",),
+        known_modules={"pkg.other": "pkg/other.py"},
+    )
+    imports = _edges(parsed, EdgeKind.IMPORT)
+    assert [(edge.target, edge.names, edge.line) for edge in imports] == [
+        ("pkg/other.py", ("Runtime",), 6),
+    ]
+
+
+def test_negated_type_checking_block_still_imports_at_runtime() -> None:
+    source = """\
+from typing import TYPE_CHECKING
+
+if not TYPE_CHECKING:
+    from pkg.other import Runtime
+"""
+    parsed = parse_source(
+        source,
+        module_id="pkg/api.py",
+        package_parts=("pkg",),
+        known_modules={"pkg.other": "pkg/other.py"},
+    )
+    assert [edge.names for edge in _edges(parsed, EdgeKind.IMPORT)] == [("Runtime",)]
+
+
+def test_dynamic_import_string_literals_create_import_edges() -> None:
+    source = """\
+import importlib
+from importlib import import_module
+
+importlib.import_module("pkg.one")
+import_module("pkg.two")
+__import__("pkg.three")
+importlib.import_module(module_name)
+"""
+    known_modules = {
+        "pkg.one": "pkg/one.py",
+        "pkg.two": "pkg/two.py",
+        "pkg.three": "pkg/three.py",
+    }
+    parsed = parse_source(
+        source,
+        module_id="pkg/api.py",
+        package_parts=("pkg",),
+        known_modules=known_modules,
+    )
+    assert [edge.target for edge in _edges(parsed, EdgeKind.IMPORT)] == [
+        "pkg/one.py",
+        "pkg/two.py",
+        "pkg/three.py",
+    ]
+
+
+def test_imported_call_resolves_to_symbol_with_a_repo_index() -> None:
+    source = """\
+from pkg.other import thing
+
+def call():
+    thing()
+"""
+    known_modules = {"pkg.other": "pkg/other.py"}
+    resolved = parse_source(
+        source,
+        module_id="pkg/api.py",
+        package_parts=("pkg",),
+        known_modules=known_modules,
+        known_symbols={"pkg.other.thing": "pkg/other.py::thing"},
+    )
+    assert [(edge.source, edge.target) for edge in _edges(resolved, EdgeKind.CALL)] == [
+        ("pkg/api.py::call", "pkg/other.py::thing"),
+    ]
+
+    fallback = parse_source(
+        source,
+        module_id="pkg/api.py",
+        package_parts=("pkg",),
+        known_modules=known_modules,
+    )
+    assert [edge.target for edge in _edges(fallback, EdgeKind.CALL)] == ["pkg/other.py"]

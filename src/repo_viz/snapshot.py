@@ -4,7 +4,9 @@
 
 - ``build_snapshot_from_sources`` — deterministic and hermetic; the unit-tested core.
   A file's churn is inherited by its symbols, so every node reports the churn of
-  the file that changed, not zero.
+  the file that changed, not zero. It parses twice: the first pass indexes dotted
+  symbol names, the second resolves calls on imported names to the defining symbol.
+- ``_symbol_index`` — fully dotted Python name to symbol node id, repo-wide.
 - ``churn_counts`` — reads tracked-file touches in the window from a checkout, a
   subdirectory (paths stay relative to it) or a workspace of checkouts (prefixed).
 - ``build_snapshot`` — reads tracked files and git churn from a real checkout.
@@ -23,9 +25,16 @@ from pathlib import Path
 from typing import Any
 
 from repo_viz.aggregate import aggregate
-from repo_viz.discovery import build_hierarchy, git_output, list_python_files, module_index, repository_checkouts
-from repo_viz.model import GraphSnapshot, Node
-from repo_viz.parsers.python_ast import parse_source
+from repo_viz.discovery import (
+    build_hierarchy,
+    git_output,
+    list_python_files,
+    module_dotted,
+    module_index,
+    repository_checkouts,
+)
+from repo_viz.model import GraphSnapshot, Node, NodeKind
+from repo_viz.parsers.python_ast import ParseResult, parse_source
 
 
 def _enclosing_path(node: Node, nodes_by_id: Mapping[str, Node]) -> str | None:
@@ -52,6 +61,20 @@ def _with_inherited_churn(
     return result
 
 
+def _symbol_index(parsed: Mapping[str, ParseResult]) -> dict[str, str]:
+    """Map fully dotted Python names to symbol node ids across the repository."""
+    index: dict[str, str] = {}
+    for path in sorted(parsed):
+        module = module_dotted(path)
+        prefix = f"{path}::"
+        for node in parsed[path].nodes:
+            if node.kind is not NodeKind.SYMBOL or not node.id.startswith(prefix):
+                continue
+            chain = [part.split("@", 1)[0] for part in node.id[len(prefix) :].split("::")]
+            index.setdefault(f"{module}.{'.'.join(chain)}", node.id)
+    return index
+
+
 def build_snapshot_from_sources(
     sources: Mapping[str, str],
     *,
@@ -72,13 +95,24 @@ def build_snapshot_from_sources(
     )
     symbols: list[Node] = []
     edges = []
+    package_parts = {path: tuple(path.split("/")[:-1]) for path in sources}
+    first_pass = {
+        path: parse_source(
+            sources[path],
+            module_id=path,
+            package_parts=package_parts[path],
+            known_modules=modules,
+        )
+        for path in sorted(sources)
+    }
+    symbol_index = _symbol_index(first_pass)
     for path in sorted(sources):
-        package_parts = tuple(path.split("/")[:-1])
         parsed = parse_source(
             sources[path],
             module_id=path,
-            package_parts=package_parts,
+            package_parts=package_parts[path],
             known_modules=modules,
+            known_symbols=symbol_index,
         )
         symbols.extend(parsed.nodes)
         edges.extend(parsed.edges)

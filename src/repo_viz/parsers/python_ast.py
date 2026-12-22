@@ -3,12 +3,22 @@
 ## Specification Map
 
 - ``parse_source`` — pure entry point; takes source text, never touches the filesystem.
-  It indexes the shapes declared in that text and accepts an optional repo-wide index.
+  It indexes the shapes declared in that text and accepts an optional repo-wide
+  ``known_symbols`` index so imported calls land on the defining symbol.
 - ``ParseResult`` — symbol nodes plus leaf edges for one module.
 - ``resolve_from`` — Python relative-import resolution against the containing package.
+- ``_Collector`` — one AST walk that records definitions, imports and pending calls;
+  ``resolve_pending_calls`` resolves them afterwards, so a forward reference
+  (``def a(): b()`` before ``def b``) still creates a call edge.
 - ``_Collector._import_edge`` — one import edge per (module, line); a ``from x import
   a, b, c`` statement carries all aliases in ``Edge.names`` instead of repeating an
   identical edge, while weight stays one per edge.
+- ``_is_type_checking_guard`` / ``_Collector.visit_If`` — imports under
+  ``if TYPE_CHECKING`` are annotation-only and never runtime import edges.
+- ``_dynamic_import_target`` — resolves ``importlib.import_module("x")`` and
+  ``__import__("x")`` string literals to an import edge.
+- ``_BaseReference`` / ``_Collector.index_bases`` — resolved base classes power both
+  inheritance edges and ``super()`` / inherited ``self`` method resolution.
 - ``is_likely_class_instantiation`` — the shared construction probe; a declared data
   shape, exception or port is never a collaborator.
 - ``function_instantiation_tags`` / ``_class_tags`` / ``_function_tags`` — structural
@@ -586,6 +596,43 @@ def dotted_name(expr: ast.expr) -> str | None:
     return None
 
 
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    """True for ``if TYPE_CHECKING`` / ``if typing.TYPE_CHECKING``."""
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _is_super_call(expr: ast.expr) -> bool:
+    """True for a bare ``super()`` call expression."""
+    return isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "super"
+
+
+def _literal_string(expr: ast.expr | None) -> str | None:
+    """The value of a string literal, else None."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _BaseReference:
+    """One resolved class base: its graph target and fully dotted Python name."""
+
+    target: str | None
+    dotted: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingCall:
+    """A call recorded during the walk, resolved once every definition is known."""
+
+    scope: str
+    class_id: str | None
+    func: ast.expr
+    line: int
+
+
 class _Collector(ast.NodeVisitor):
     def __init__(
         self,
@@ -593,24 +640,38 @@ class _Collector(ast.NodeVisitor):
         package_parts: tuple[str, ...],
         known_modules: Mapping[str, str],
         shapes: ShapeIndex,
+        known_symbols: Mapping[str, str] | None = None,
     ) -> None:
         self.module_id = module_id
         self.package_parts = package_parts
         self.known_modules = known_modules
+        self.known_symbols = dict(known_symbols or {})
+        self.known_symbol_ids = set(self.known_symbols.values())
         self.shapes = shapes
         self.is_test = _is_test_module(module_id)
         self.nodes: list[Node] = []
         self.edges: list[Edge] = []
         self.aliases: dict[str, str] = {}
+        self.imported_symbols: dict[str, tuple[str, str]] = {}
         self.defined: dict[str, str] = {}
         self.symbol_ids: set[str] = set()
         self.node_ids: dict[int, str] = {}
         self.scopes: list[str] = []
+        self.class_scopes: list[str] = []
+        self.scope_symbols: dict[str, dict[str, str]] = {}
+        self.parents: dict[str, str] = {}
+        self.pending_calls: list[_PendingCall] = []
+        self.class_bases: dict[str, tuple[_BaseReference, ...]] = {}
         self._import_edges: dict[tuple[str, int], int] = {}
+        self._type_checking = 0
 
     @property
     def scope(self) -> str:
         return self.scopes[-1] if self.scopes else self.module_id
+
+    @property
+    def class_id(self) -> str | None:
+        return self.class_scopes[-1] if self.class_scopes else None
 
     def _add_symbol(
         self,
@@ -626,6 +687,10 @@ class _Collector(ast.NodeVisitor):
             symbol_id = f"{symbol_id}@{getattr(node, 'lineno', 0)}"
         self.node_ids[id(node)] = symbol_id
         self.symbol_ids.add(symbol_id)
+        self.parents[symbol_id] = parent
+        name = getattr(node, "name", None)
+        if name:
+            self.scope_symbols.setdefault(parent, {}).setdefault(name, symbol_id)
         self.nodes.append(
             Node(
                 id=symbol_id,
@@ -666,7 +731,9 @@ class _Collector(ast.NodeVisitor):
                 )
                 self.defined[f"{node.name}.{item.name}"] = method_id
         self.scopes.append(class_id)
+        self.class_scopes.append(class_id)
         self.generic_visit(node)
+        self.class_scopes.pop()
         self.scopes.pop()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -695,18 +762,37 @@ class _Collector(ast.NodeVisitor):
         self.generic_visit(node)
         self.scopes.pop()
 
+    def visit_If(self, node: ast.If) -> None:
+        guarded = _is_type_checking_guard(node.test)
+        self.visit(node.test)
+        if guarded:
+            self._type_checking += 1
+            for statement in node.body:
+                self.visit(statement)
+            self._type_checking -= 1
+        else:
+            for statement in node.body:
+                self.visit(statement)
+        for statement in node.orelse:
+            self.visit(statement)
+
     def visit_Import(self, node: ast.Import) -> None:
+        if self._type_checking:
+            return
         for alias in node.names:
             self.aliases[alias.asname or alias.name.split(".")[0]] = alias.name
             self._import_edge(alias.name, node.lineno)
-        self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if self._type_checking:
+            return
         module = resolve_from(node.module, node.level, self.package_parts)
         for alias in node.names:
-            self.aliases[alias.asname or alias.name] = module
+            local = alias.asname or alias.name
+            self.aliases[local] = module
+            if alias.name != "*":
+                self.imported_symbols[local] = (module, alias.name)
         self._import_edge(module, node.lineno, tuple(alias.name for alias in node.names))
-        self.generic_visit(node)
 
     def _import_edge(self, dotted: str, line: int, names: tuple[str, ...] = ()) -> None:
         """Record one import edge per (module, line), merging names from every statement.
@@ -736,30 +822,139 @@ class _Collector(ast.NodeVisitor):
         self.edges[index] = replace(existing, names=existing.names + names)
 
     def visit_Call(self, node: ast.Call) -> None:
-        dotted = _resolve_call(self, node.func)
-        if dotted is not None:
+        dynamic = _dynamic_import_target(self, node)
+        if dynamic is not None:
+            self._import_edge(dynamic, node.lineno)
+        self.pending_calls.append(
+            _PendingCall(scope=self.scope, class_id=self.class_id, func=node.func, line=node.lineno)
+        )
+        self.generic_visit(node)
+
+    def lookup_name(self, scope: str, name: str) -> str | None:
+        """Resolve a bare name from the nearest enclosing scope outwards."""
+        current: str | None = scope
+        while current is not None:
+            table = self.scope_symbols.get(current)
+            if table is not None and name in table:
+                return table[name]
+            current = self.parents.get(current)
+        return None
+
+    def resolve_pending_calls(self) -> None:
+        """Second pass: resolve recorded calls now that every definition is known."""
+        for pending in self.pending_calls:
+            dotted = _resolve_call(self, pending.func, scope=pending.scope, class_id=pending.class_id)
+            if dotted is None:
+                continue
             kind, tracks, tags = classify_call(dotted)
             if tags:
-                _attach_tags(self, tags)
+                _attach_tags(self, pending.scope, tags)
                 target = self.known_modules.get(dotted, EXTERNAL_ID)
             elif dotted in self.symbol_ids:
+                target, kind, tracks = dotted, EdgeKind.CALL, frozenset({Track.CONTROL})
+            elif dotted in self.known_symbols:
+                target, kind, tracks = self.known_symbols[dotted], EdgeKind.CALL, frozenset({Track.CONTROL})
+            elif dotted in self.known_symbol_ids:
                 target, kind, tracks = dotted, EdgeKind.CALL, frozenset({Track.CONTROL})
             else:
                 module = _longest_known_prefix(self.known_modules, dotted)
                 if module is None or module == self.module_id:
-                    return
+                    continue
                 target, kind, tracks = module, EdgeKind.CALL, frozenset({Track.CONTROL})
-            if target != self.scope:  # recursion is a self-loop, not an interaction
+            if target != pending.scope:  # recursion is a self-loop, not an interaction
                 self.edges.append(
                     Edge(
-                        source=self.scope,
+                        source=pending.scope,
                         target=target,
                         kind=kind,
                         tracks=tracks,
-                        line=node.lineno,
+                        line=pending.line,
                     )
                 )
-        self.generic_visit(node)
+
+    def resolve_instance_method(self, class_id: str, path: list[str]) -> str | None:
+        """Resolve ``self.<path>`` / ``cls.<path>`` against the class hierarchy."""
+        found = self._method_in_hierarchy(class_id, path)
+        return found if found is not None else self.resolve_super_method(class_id, path)
+
+    def resolve_super_method(self, class_id: str | None, path: list[str]) -> str | None:
+        """Resolve ``super().<path>`` against the nearest base classes."""
+        if class_id is None:
+            return None
+        for reference in self.class_bases.get(class_id, ()):
+            if reference.target is not None and reference.target in self.symbol_ids:
+                found = self._method_in_hierarchy(reference.target, path)
+                if found is not None:
+                    return found
+            if reference.dotted:
+                found = self.known_symbols.get(".".join([reference.dotted, *path]))
+                if found is not None:
+                    return found
+        return None
+
+    def _method_in_hierarchy(self, class_id: str, path: list[str]) -> str | None:
+        """Breadth-first lookup of a method name through local base classes."""
+        queue = [class_id]
+        seen: set[str] = set()
+        while queue:
+            current = queue.pop(0)
+            if current in seen:
+                continue
+            seen.add(current)
+            candidate = "::".join([current, *path])
+            if candidate in self.symbol_ids:
+                return candidate
+            for reference in self.class_bases.get(current, ()):
+                if reference.target is not None and reference.target in self.symbol_ids:
+                    queue.append(reference.target)
+                elif reference.dotted:
+                    found = self.known_symbols.get(".".join([reference.dotted, *path]))
+                    if found is not None:
+                        return found
+        return None
+
+    def index_bases(self, tree: ast.AST) -> None:
+        """Resolve each class's bases, emit inheritance edges and keep them for super()."""
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            class_id = self.node_ids.get(id(node))
+            if class_id is None:
+                continue
+            references: list[_BaseReference] = []
+            for base in node.bases:
+                raw = dotted_name(base) or ""
+                target = self.defined.get(raw)
+                dotted = raw
+                if target is None:
+                    imported = self.imported_symbols.get(raw)
+                    if imported is not None:
+                        module, name = imported
+                        dotted = f"{module}.{name}"
+                        target = _longest_known_prefix(self.known_modules, module)
+                    else:
+                        alias = self.aliases.get(raw)
+                        if alias is not None:
+                            dotted = f"{alias}.{raw}"
+                            target = _longest_known_prefix(self.known_modules, alias)
+                if target is None:
+                    target = _longest_known_prefix(self.known_modules, dotted)
+                references.append(_BaseReference(target=target, dotted=dotted))
+                if (
+                    target is not None
+                    and target != class_id
+                    and (target in self.symbol_ids or target in self.known_modules.values())
+                ):
+                    self.edges.append(
+                        Edge(
+                            source=class_id,
+                            target=target,
+                            kind=EdgeKind.INHERIT,
+                            tracks=frozenset({Track.CONTROL}),
+                            line=node.lineno,
+                        )
+                    )
+            self.class_bases[class_id] = tuple(references)
 
 
 def _longest_known_prefix(known_modules: Mapping[str, str], dotted: str) -> str | None:
@@ -770,9 +965,39 @@ def _longest_known_prefix(known_modules: Mapping[str, str], dotted: str) -> str 
     return known_modules[max(candidates, key=len)]
 
 
-def _attach_tags(collector: _Collector, tags: frozenset[str]) -> None:
-    """Merge derived tags into the node for the collector's current scope."""
-    scope_id = collector.scope
+def _dynamic_import_target(collector: _Collector, call: ast.Call) -> str | None:
+    """The module named by ``importlib.import_module(...)`` or ``__import__(...)``."""
+    func = call.func
+    recognized = False
+    if isinstance(func, ast.Name):
+        if func.id == "__import__":
+            recognized = True
+        else:
+            recognized = collector.imported_symbols.get(func.id) == ("importlib", "import_module")
+    elif isinstance(func, ast.Attribute) and func.attr == "import_module" and isinstance(func.value, ast.Name):
+        base = func.value.id
+        recognized = base == "importlib" or collector.aliases.get(base) == "importlib"
+    if not recognized or not call.args:
+        return None
+    target = _literal_string(call.args[0])
+    if target is None:
+        return None
+    if not target.startswith("."):
+        return target
+    level = len(target) - len(target.lstrip("."))
+    module = target.lstrip(".") or None
+    package = _literal_string(call.args[1]) if len(call.args) > 1 else None
+    if package is None:
+        package = next(
+            (_literal_string(keyword.value) for keyword in call.keywords if keyword.arg == "package"),
+            None,
+        )
+    package_parts = tuple(package.split(".")) if package else collector.package_parts
+    return resolve_from(module, level, package_parts)
+
+
+def _attach_tags(collector: _Collector, scope_id: str, tags: frozenset[str]) -> None:
+    """Merge derived tags into the node for ``scope_id``."""
     collector.nodes = [
         Node(
             id=node.id,
@@ -791,11 +1016,22 @@ def _attach_tags(collector: _Collector, tags: frozenset[str]) -> None:
     ]
 
 
-def _resolve_call(collector: _Collector, func: ast.expr) -> str | None:
-    """Resolve a call target against imports and symbols known to the collector."""
+def _resolve_call(
+    collector: _Collector,
+    func: ast.expr,
+    *,
+    scope: str,
+    class_id: str | None,
+) -> str | None:
+    """Resolve a call target against definitions, imports and the class hierarchy."""
     if isinstance(func, ast.Name):
-        if func.id in collector.defined:
-            return collector.defined[func.id]
+        local = collector.lookup_name(scope, func.id)
+        if local is not None:
+            return local
+        imported = collector.imported_symbols.get(func.id)
+        if imported is not None:
+            module, name = imported
+            return f"{module}.{name}"
         return collector.aliases.get(func.id)
     if isinstance(func, ast.Attribute):
         parts: list[str] = []
@@ -803,13 +1039,24 @@ def _resolve_call(collector: _Collector, func: ast.expr) -> str | None:
         while isinstance(current, ast.Attribute):
             parts.append(current.attr)
             current = current.value
+        path = list(reversed(parts))
         if isinstance(current, ast.Name):
             base = current.id
+            if base in {"self", "cls"} and class_id is not None:
+                return collector.resolve_instance_method(class_id, path)
+            imported = collector.imported_symbols.get(base)
+            if imported is not None:
+                module, name = imported
+                return ".".join([module, name, *path])
             if base in collector.aliases:
-                return ".".join([collector.aliases[base], *reversed(parts)])
-            if base in collector.defined:
-                candidate = f"{collector.defined[base]}::{'.'.join(reversed(parts))}"
-                return candidate if candidate in collector.symbol_ids else None
+                return ".".join([collector.aliases[base], *path])
+            local = collector.lookup_name(scope, base)
+            if local is not None:
+                candidate = "::".join([local, *path])
+                if candidate in collector.symbol_ids:
+                    return candidate
+        if _is_super_call(current):
+            return collector.resolve_super_method(class_id, path)
     return None
 
 
@@ -820,6 +1067,7 @@ def parse_source(
     package_parts: tuple[str, ...] = (),
     known_modules: Mapping[str, str] | None = None,
     shape_index: ShapeIndex | None = None,
+    known_symbols: Mapping[str, str] | None = None,
 ) -> ParseResult:
     """Parse one module's source text into symbol nodes and leaf edges.
 
@@ -827,38 +1075,15 @@ def parse_source(
     the shapes declared in this module are always indexed locally. Callers that walk a
     repository can pass the full index so a dataclass declared in another module is
     still recognised where it is constructed.
+
+    ``known_symbols`` maps fully dotted Python names (``pkg.core.Engine.start``) to
+    symbol node ids (``pkg/core.py::Engine::start``), so a call on an imported name
+    lands on the defining symbol rather than the module file.
     """
     shapes = build_shape_index({module_id: source}).merged(shape_index)
     tree = ast.parse(source)
-    collector = _Collector(module_id, package_parts, dict(known_modules or {}), shapes)
+    collector = _Collector(module_id, package_parts, dict(known_modules or {}), shapes, known_symbols)
     collector.visit(tree)
-    # Inheritance edges: resolved after all classes are known.
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ClassDef):
-            continue
-        class_id = collector.node_ids.get(id(node))
-        if class_id is None:
-            continue
-        for base in node.bases:
-            dotted = dotted_name(base) or ""
-            target = collector.defined.get(dotted)
-            if target is None:
-                alias = collector.aliases.get(dotted)
-                target = _longest_known_prefix(collector.known_modules, alias) if alias is not None else None
-            if target is None:
-                target = _longest_known_prefix(collector.known_modules, dotted)
-            if (
-                target is not None
-                and target != class_id
-                and (target in collector.symbol_ids or target in collector.known_modules.values())
-            ):
-                collector.edges.append(
-                    Edge(
-                        source=class_id,
-                        target=target,
-                        kind=EdgeKind.INHERIT,
-                        tracks=frozenset({Track.CONTROL}),
-                        line=node.lineno,
-                    )
-                )
+    collector.index_bases(tree)
+    collector.resolve_pending_calls()
     return ParseResult(nodes=tuple(collector.nodes), edges=tuple(collector.edges))
