@@ -57,7 +57,7 @@ fmt:
 
 # Lint and type/format check, no mutations
 [group("dev")]
-check:
+check: check-unit-disk-ratchet
     uv run ruff check src/ tests/
     uv run ruff format --check src/ tests/
     uv run pyright src/
@@ -243,6 +243,11 @@ gen-api:
 [group("dev")]
 gen-check:
     uv run python -m repo_viz.autogen.cli check-api
+
+# Ratchet: unit-test files that touch disk or SQLite may not rise above config/unit_disk_ratchet.yaml.
+[group("dev")]
+check-unit-disk-ratchet:
+    uv run python scripts/dev/unit_disk_ratchet.py
 
 # Example: If this repo manages jobs
 # [group("fleet")]
