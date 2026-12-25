@@ -211,6 +211,10 @@ _STRUCTURAL_WEIGHTS: Mapping[tuple[str, State], float] = {
     ("cognitive_friction", State.PARTIAL): 1.5,
     ("churn", State.VIOLATION): 2.0,
     ("churn", State.PARTIAL): 1.0,
+    ("unit_leakage", State.VIOLATION): 3.0,
+    ("unit_leakage", State.PARTIAL): 1.5,
+    ("autouse_fan_out", State.VIOLATION): 3.0,
+    ("autouse_fan_out", State.PARTIAL): 1.0,
     # Hygiene is separately capped in ``compute_squeeze_breakdown``; the entry
     # keeps the table exhaustive for every configured indicator.
     ("hygiene", State.VIOLATION): 2.0,

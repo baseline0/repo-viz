@@ -374,6 +374,61 @@ def merge_shape_index(target: dict[str, float | str], incoming: dict[str, float 
             target[name] = candidate.value
 
 
+_UNIT_LEAK_CALLS = frozenset(
+    {
+        "socket.socket",
+        "socket.create_connection",
+        "sqlite3.connect",
+        "sqlite3.connect",
+        "sqlalchemy.create_engine",
+        "sqlalchemy.create_engine_from_connection",
+        "TestClient",
+        "LifespanManager",
+    }
+)
+
+
+def _count_unit_leak_calls(tree: ast.AST) -> int:
+    count = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _dotted_name(node.func) in _UNIT_LEAK_CALLS:
+            count += 1
+    return count
+
+
+def _count_autouse_fixtures(tree: ast.AST) -> int:
+    count = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for dec in node.decorator_list:
+            if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr == "fixture":
+                for kw in dec.keywords:
+                    if kw.arg == "autouse" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                        count += 1
+    return count
+
+
+def _unit_leakage_slices(tree: ast.AST | None, rel_path: str) -> tuple[dict[str, float | str], dict[str, float | str]]:
+    if tree is None or not _is_test_file(rel_path):
+        return {}, {}
+    count = _count_unit_leak_calls(tree)
+    if not count:
+        return {}, {}
+    return {rel_path: float(count)}, {rel_path: f"unit-test leakage via socket/db/TestClient/lifespan: {count}"}
+
+
+def _autouse_fanout_slices(
+    tree: ast.AST | None, rel_path: str
+) -> tuple[dict[str, float | str], dict[str, float | str]]:
+    if tree is None:
+        return {}, {}
+    count = _count_autouse_fixtures(tree)
+    if not count:
+        return {}, {}
+    return {rel_path: float(count)}, {rel_path: f"autouse=True fixtures: {count}"}
+
+
 def _file_value_slices(repo_root: Path, rel_path: str, source: str | None = None) -> dict[str, dict[str, float | str]]:
     """Every per-file producer's contribution for one file, over one parse.
 
@@ -388,6 +443,8 @@ def _file_value_slices(repo_root: Path, rel_path: str, source: str | None = None
     test_smell_counts, test_smell_locators = _test_smell_slices(text, tree, rel_path)
     swallow_counts, swallow_locators = _exception_swallow_slices(text, tree, rel_path)
     satd_count = satd_from_source(text)
+    unit_leakage, unit_leakage_locators = _unit_leakage_slices(tree, rel_path)
+    autouse_fan_out, autouse_fanout_locators = _autouse_fanout_slices(tree, rel_path)
     return {
         "blocking_persistence": dict(persistence_counts),
         "blocking_persistence_locators": dict(persistence_locators),
@@ -397,6 +454,10 @@ def _file_value_slices(repo_root: Path, rel_path: str, source: str | None = None
         "exception_swallow": dict(swallow_counts),
         "exception_swallow_locators": dict(swallow_locators),
         "shape_index": shape_index_from_source(text, tree=tree),
+        "unit_leakage": unit_leakage,
+        "unit_leakage_locators": dict(unit_leakage_locators),
+        "autouse_fan_out": autouse_fan_out,
+        "autouse_fan_out_locators": dict(autouse_fanout_locators),
         **_visibility_slices(text, tree, rel_path),
     }
 
@@ -423,6 +484,10 @@ def collect_values(
         "test_smell_locators": {},
         "exception_swallow": {},
         "exception_swallow_locators": {},
+        "unit_leakage": {},
+        "unit_leakage_locators": {},
+        "autouse_fan_out": {},
+        "autouse_fan_out_locators": {},
         "public_symbols": {},
         "private_symbols": {},
         "shape_index": {},
@@ -818,6 +883,8 @@ def scan_test_smells(
                 self._add("TS002", node.lineno, f"Direct network API call via {dotted} in unit test")
             if dotted in _SUBPROCESS_CALLS:
                 self._add("TS003", node.lineno, f"Direct subprocess/shell invocation via {dotted} in unit test")
+            if dotted in _UNIT_LEAK_CALLS:
+                self._add("TS003", node.lineno, f"Unit-test leak via {dotted}")
             if _pytest_raises_broad(node):
                 exc = _dotted_name(node.args[0]) if node.args else "Exception"
                 self._add("TS004", node.lineno, f"Broad pytest.raises({exc}) assertion")

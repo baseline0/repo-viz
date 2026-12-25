@@ -210,6 +210,34 @@ timeout_seconds = 5
 thresholds = { partial = 0, violation = 2 }
 evidence = "2026-12-15 v1 static AST scan across 5 fleet repos: 0 smells (TS001-TS005); TS002 exemption for MockTransport-hydrated httpx.Client/AsyncClient; counts-per-repo: fleet-agents=0, fleet-base=0, fleet-coordination=0, fleet-ops=0, infrastructure=0; TS006-TS008 added 2026-12-20 without calibration"
 
+# Unit-to-integration leakage slot (v1 producer-backed, enabled).
+[[indicators]]
+id = "unit_leakage"
+label = "Unit-to-integration leakage"
+glyph = "bug"
+position = 17
+colors = { verified = "#2dd4a7", na = "#64748b", partial = "#f59e0b", violation = "#f43f5e" }
+compute = "repo_viz.indicators.builtin:unit_leakage"
+enabled = true
+triggers = ["render", "change"]
+timeout_seconds = 5
+# Provisional: static AST scan for socket/db/TestClient/lifespan in unit test files; provisional thresholds, no calibration snapshot
+evidence = "2026-12-25 audit scan: adds DB/socket/TestClient/lifespan detection in unit test files; counts-per-repo: calibrated post-run"
+
+# Autouse fixture fan-out slot (v1 producer-backed, enabled).
+[[indicators]]
+id = "autouse_fan_out"
+label = "Autouse fixture fan-out"
+glyph = "check"
+position = 18
+colors = { verified = "#2dd4a7", na = "#64748b", partial = "#f59e0b", violation = "#f43f5e" }
+compute = "repo_viz.indicators.builtin:autouse_fan_out"
+enabled = true
+triggers = ["render", "change"]
+timeout_seconds = 5
+# Provisional: static AST scan for autouse=True fixture definitions across conftest files; provisional thresholds, no calibration snapshot
+evidence = "2026-12-25 audit scan: adds autouse fixture count detection; counts-per-repo: calibrated post-run"
+
 # Per-target overrides. A named target replaces only the listed thresholds for
 # the named indicator; targets with no entry keep the indicator values above.
 # Shape: [targets."repo-name"."indicator-id"] with numeric threshold values.

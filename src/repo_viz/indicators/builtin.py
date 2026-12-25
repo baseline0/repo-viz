@@ -441,3 +441,45 @@ def exception_swallow(node: Node, context: EvaluationContext) -> Evaluation:
     if value >= _threshold(context, "partial", _EXCEPTION_SWALLOW_PARTIAL):
         return Evaluation(State.PARTIAL, value, evidence)
     return Evaluation(State.VERIFIED, value, evidence)
+
+
+_UNIT_LEAKAGE_PARTIAL = 1
+_UNIT_LEAKAGE_VIOLATION = 3
+
+
+def unit_leakage(node: Node, context: EvaluationContext) -> Evaluation:
+    """Unit-to-integration leakage (socket/db/TestClient/lifespan) in unit test files; producer required."""
+    path = _node_path(node, context)
+    if not _is_test_path(path):
+        return Evaluation(State.NA, None, "not a test file")
+    value = _produced(context, "unit_leakage", node)
+    if value is None:
+        return Evaluation(State.NA, None, "unit-leakage producer not configured")
+    locators = _produced_text(context, "unit_leakage_locators", node) or "no locators supplied"
+    evidence = f"{locators}; unit-test leakage via socket/db/TestClient/lifespan; provisional thresholds, no calibration snapshot"
+    if value >= _threshold(context, "violation", _UNIT_LEAKAGE_VIOLATION):
+        return Evaluation(State.VIOLATION, value, evidence)
+    if value >= _threshold(context, "partial", _UNIT_LEAKAGE_PARTIAL):
+        return Evaluation(State.PARTIAL, value, evidence)
+    return Evaluation(State.VERIFIED, value, evidence)
+
+
+_AUTOUSE_FANOUT_PARTIAL = 1
+_AUTOUSE_FANOUT_VIOLATION = 5
+
+
+def autouse_fan_out(node: Node, context: EvaluationContext) -> Evaluation:
+    """autouse=True fixture fan-out per test file; producer required."""
+    path = _node_path(node, context)
+    if not (_is_test_path(path) or path.endswith("conftest.py")):
+        return Evaluation(State.NA, None, "not a test file")
+    value = _produced(context, "autouse_fan_out", node)
+    if value is None:
+        return Evaluation(State.NA, None, "autouse fan-out producer not configured")
+    locators = _produced_text(context, "autouse_fan_out_locators", node) or "no locators supplied"
+    evidence = f"{locators}; autouse=True fixture fan-out; provisional thresholds, no calibration snapshot"
+    if value >= _threshold(context, "violation", _AUTOUSE_FANOUT_VIOLATION):
+        return Evaluation(State.VIOLATION, value, evidence)
+    if value >= _threshold(context, "partial", _AUTOUSE_FANOUT_PARTIAL):
+        return Evaluation(State.PARTIAL, value, evidence)
+    return Evaluation(State.VERIFIED, value, evidence)
