@@ -8,11 +8,16 @@ ceiling in the same commit that lowers the count.
 from __future__ import annotations
 
 import re
-import sys
 
+import typer
 import yaml
 
 from repo_viz.constants import CONFIG_DIR, TESTS_DIR
+
+app = typer.Typer(
+    add_completion=False,
+    help="Count unit-test files that touch disk or SQLite and enforce the configured ceiling.",
+)
 
 UNIT = TESTS_DIR / "unit"
 CEILING_FILE = CONFIG_DIR / "unit_disk_ratchet.yaml"
@@ -28,16 +33,17 @@ def count() -> int:
     )
 
 
-def main() -> int:
+@app.command()
+def main() -> None:
+    """Check unit-test disk/SQLite file count against config/unit_disk_ratchet.yaml."""
     ceiling = int(yaml.safe_load(CEILING_FILE.read_text(encoding="utf-8"))["disk_files"])
     current = count()
     if current > ceiling:
         print(f"unit disk ratchet: {current} unit files use disk or SQLite, above the ceiling of {ceiling}.")
         print("Convert the new test to mocks, or lower a ceiling only after converting files.")
-        return 1
+        raise typer.Exit(code=1)
     print(f"unit disk ratchet: {current} unit files use disk or SQLite (ceiling {ceiling}).")
-    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    app()
