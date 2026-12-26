@@ -7,7 +7,7 @@
 # delegate to Typer CLI apps for complex logic (agents, job queuing, governance checks).
 #
 # PAVED ROADS:
-# - Cache cleaning (clean, clean-cache) vendored from fleet-base
+# - Cache cleaning (clean, clean-cache) and shared fleet recipes via just/fleet-recipes.just
 # - Domain-specific recipes live in this justfile so generators can discover them from the Typer app
 # - Typer CLI apps (src/<repo>/cli.py) handle multi-step workflows, job dispatch
 # - Job queuing via uv run <module> commands (agent dispatch, WorkItem lifecycle)
@@ -25,13 +25,10 @@ set shell := ["bash", "-c"]
 # IMPORTS: Shared recipes & modules
 # ============================================================================
 
-# Shared modules from fleet-base, vendored into just/. Install with:
-#   uv run python -m fleet_base.vendor_just install --repo <this repo>   (run in fleet-base's checkout)
-# The installer checks that every vendored module is imported here, so keep all three.
+# Shared recipe wrappers from fleet-base, generated into just/fleet-recipes.just.
+# Verify with `fleet recipe-wrappers check --repo .`; regenerate with `--apply`.
 # A recipe name may be defined only once: to change one, rename the local recipe, never override it.
-import 'just/fleet-clean.just'
-import 'just/fleet-commit.just'
-import 'just/repo-push.just'
+import 'just/fleet-recipes.just'
 # Generated from the Typer app; regenerate with `just generate-endpoints`.
 import 'just/generated.just'
 
