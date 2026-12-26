@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import functools
 import json
-import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -24,6 +23,7 @@ from repo_viz.constants import REPO_ROOT
 from repo_viz.indicators.registry import validate_config
 from repo_viz.indicators.spec import load_config
 from repo_viz.operations import collect_metrics
+from repo_viz.settings import Settings
 from repo_viz.snapshot import build_snapshot, snapshot_counts, write_snapshot
 from repo_viz.workitem import work_item_request_from_artifacts, write_work_item
 
@@ -31,13 +31,13 @@ READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempot
 WRITES_FILES = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False
 )
-DATA_DIR = Path(os.environ.get("FLEET_DATA_DIR", str(REPO_ROOT / ".fleet")))
+DATA_DIR = Settings.from_env().data_dir
 CONFIG_PATH = REPO_ROOT / "config" / "indicators.toml"
 
 
 def _config_path() -> Path:
     """A mission may supply thresholds tuned for its own target repository."""
-    return Path(os.environ.get("REPO_VIZ_INDICATOR_CONFIG", str(CONFIG_PATH)))
+    return Path(Settings.from_env().indicator_config or str(CONFIG_PATH))
 
 
 def _envelope(view: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:

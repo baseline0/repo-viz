@@ -6,7 +6,6 @@ The authenticated FastAPI service is in repo_viz.server; this handler is for loc
 from __future__ import annotations
 
 import json
-import os
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,10 +14,11 @@ from typing import Any
 from repo_viz.audit import audit_from_artifacts
 from repo_viz.constants import REPO_ROOT
 from repo_viz.indicators.spec import IndicatorConfig
+from repo_viz.settings import Settings
 from repo_viz.workitem import build_work_item_payload, write_work_item
 
 STATIC_DIR = REPO_ROOT / "src" / "repo_viz" / "static"
-DATA_DIR = Path(os.environ.get("FLEET_DATA_DIR", str(REPO_ROOT / ".fleet")))
+DATA_DIR = Settings.from_env().data_dir
 
 
 class ViewerHandler(SimpleHTTPRequestHandler):

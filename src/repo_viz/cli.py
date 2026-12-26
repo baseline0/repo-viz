@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +25,6 @@ import typer
 from repo_viz.audit import audit_from_artifacts, write_report
 from repo_viz.autogen.api_expose import expose
 from repo_viz.cache import open_cache
-from repo_viz.constants import REPO_ROOT
 from repo_viz.discovery import list_python_files
 from repo_viz.indicators.producers import collect_values, coverage_from_json
 from repo_viz.indicators.registry import evaluate, validate_config, validate_results, write_results
@@ -35,12 +33,13 @@ from repo_viz.model import GraphSnapshot
 from repo_viz.operations import collect_metrics, context_from_snapshot
 from repo_viz.output import JsonOption, command_output
 from repo_viz.review_digests import REVIEW_DIGEST_SCHEMA, build_review_digest_bundle
+from repo_viz.settings import Settings
 from repo_viz.snapshot import build_snapshot, snapshot_counts, write_snapshot
 from repo_viz.web import serve as serve_viewer
 from repo_viz.workitem import work_item_request_from_artifacts, write_work_item
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
-DATA_DIR = Path(os.environ.get("FLEET_DATA_DIR", str(REPO_ROOT / ".fleet")))
+DATA_DIR = Settings.from_env().data_dir
 
 
 def _artifact_path(value: str, name: str) -> Path:
@@ -208,7 +207,7 @@ def collect(
         report = collect_metrics(
             repo.resolve(),
             resolved_out_dir,
-            Path(config) if config else Path(os.environ.get("REPO_VIZ_INDICATOR_CONFIG", "config/indicators.toml")),
+            Path(config) if config else Path(Settings.from_env().indicator_config or "config/indicators.toml"),
             trigger=trigger,
             days=days,
             coverage_path=coverage,

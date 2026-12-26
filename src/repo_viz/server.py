@@ -11,7 +11,6 @@ from __future__ import annotations
 import contextlib
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
-from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -21,21 +20,17 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from repo_viz.api_routes_autogen import router as generated_router
 from repo_viz.auth import authorize
-from repo_viz.constants import REPO_ROOT
 from repo_viz.mcp_server import build_server
+from repo_viz.settings import Settings
 from repo_viz.web import STATIC_DIR
 
 PROBE_PATHS = {"/healthz", "/readyz", "/ready"}
-DATA_DIR = Path(os.environ.get("FLEET_DATA_DIR", str(REPO_ROOT / ".fleet")))
+DATA_DIR = Settings.from_env().data_dir
 
 
 def create_app(*, allow_write: bool | None = None) -> FastAPI:
     """Build the service; probes stay public and /api/* and /mcp are authenticated."""
-    write_enabled = (
-        allow_write
-        if allow_write is not None
-        else os.environ.get("REPO_VIZ_ALLOW_WRITE", "").lower() in {"1", "true", "yes"}
-    )
+    write_enabled = allow_write if allow_write is not None else Settings.from_env().allow_write
     mcp_server = build_server(allow_write=write_enabled)
 
     @contextlib.asynccontextmanager

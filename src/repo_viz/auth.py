@@ -13,13 +13,16 @@ import json
 import os
 from collections.abc import Mapping
 
+from repo_viz.settings import Settings
+
 TOOL_NAME = "repo-viz"
 
 
-def _key_table() -> dict[str, dict[str, object]]:
-    raw = os.environ.get("FLEET_API_KEYS")
+def _key_table(settings: Settings | None = None) -> dict[str, dict[str, object]]:
+    cfg = settings or Settings.from_env()
+    raw = cfg.fleet_api_keys
     if not raw:
-        path = os.environ.get("FLEET_API_KEYS_FILE")
+        path = cfg.fleet_api_keys_file
         if path and os.path.isfile(path):
             with open(path, encoding="utf-8") as handle:
                 raw = handle.read()
@@ -40,8 +43,9 @@ def authorize(method: str, path: str, headers: Mapping[str, str]) -> tuple[int, 
     prefix = "bearer "
     if token.lower().startswith(prefix):
         token = token[len(prefix) :]
-    master = os.environ.get("FLEET_API_KEY", "")
-    table = _key_table()
+    cfg = Settings.from_env()
+    master = cfg.fleet_api_key
+    table = _key_table(cfg)
 
     if master and hmac.compare_digest(token, master):
         return None
@@ -58,6 +62,6 @@ def authorize(method: str, path: str, headers: Mapping[str, str]) -> tuple[int, 
             return 403, "read-only key cannot write"
         return None
 
-    if os.environ.get("FLEET_REQUIRE_AUTH") == "1" and not master and not table:
+    if cfg.require_auth and not master and not table:
         return 503, "auth is required but no keys are configured"
     return 401, "missing or invalid API key"
