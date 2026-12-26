@@ -11,6 +11,7 @@
   ``--summary-only`` and ``--top`` compact the payload, and both commands cache
   under the fleet state root unless ``--no-cache`` is given.
 - ``review_digests`` — emit canonical review digests for stored structural artifacts.
+- ``workflows`` — audit paved-road CLIs, de facto callers, and workflow drift.
 - ``serve`` — block on the built viewer's static server.
 """
 
@@ -391,6 +392,36 @@ def calibrate(
             f"calibration: {payload['degraded_nodes']}/{payload['total_nodes']} degraded nodes, "
             f"top driver {top[0]} ({top[1]['nodes']} nodes), sample {len(payload['sample'])} -> {out}"
         )
+        out_stream.data = payload
+    return payload
+
+
+@app.command()
+def workflows(
+    repo: Path = typer.Option(..., "--repo", help="Repository checkout to audit"),
+    output_format: str = typer.Option("markdown", "--format", help="Output format: markdown or json"),
+    out: str = typer.Option("", "--out", help="Optional output file path"),
+    json_output: bool = JsonOption,
+) -> dict[str, Any]:
+    """Audit paved-road CLI commands, de facto callers, and workflow drift."""
+    from repo_viz.workflow_audit import audit_workflows, render_workflow_audit_markdown
+
+    if output_format not in {"markdown", "json"}:
+        raise typer.BadParameter("format must be markdown or json")
+
+    emit_json = json_output or output_format == "json"
+    report = audit_workflows(Path(repo))
+    payload = report.to_dict()
+    rendered_md = render_workflow_audit_markdown(report)
+    if out:
+        out_path = Path(out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n" if emit_json else rendered_md,
+            encoding="utf-8",
+        )
+    with command_output(emit_json) as out_stream:
+        out_stream.echo(rendered_md)
         out_stream.data = payload
     return payload
 
