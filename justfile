@@ -246,6 +246,11 @@ gen-check:
 check-unit-disk-ratchet:
     uv run python scripts/dev/unit_disk_ratchet.py
 
+# Scan fleet repositories for zero-caller justfile recipe candidates.
+[group("dev")]
+zero-caller-check ROOT *ARGS:
+    uv run python -m repo_viz.zero_caller_detector --root "{{ROOT}}" {{ARGS}}
+
 # Example: If this repo manages jobs
 # [group("fleet")]
 # queue-status:
