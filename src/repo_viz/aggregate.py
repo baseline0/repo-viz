@@ -2,10 +2,11 @@
 
 ## Specification Map
 
-- ``ancestor_chain`` — root-to-node path used for every boundary walk.
-- ``aggregate`` — converts leaf edges into per-wall port counters and macro edges.
-- Port angles are deliberately NOT computed here: that is the frozen layout step.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| ancestor_chain computes root-to-node path used for every boundary walk | aggregate.py:ancestor_chain | test_ancestor_chain_and_lca |
+| aggregate converts leaf edges into per-wall port counters and macro edges | aggregate.py:aggregate | test_cross_boundary_edge_counts_ports_on_every_wall |
+| Port angles are deliberately NOT computed here; frozen layout step computes them | ADR-002 § Decision (frozen layout) | docstring invariant (no automated test) |"""
 
 from __future__ import annotations
 

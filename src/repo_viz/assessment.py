@@ -2,42 +2,28 @@
 
 ## Specification Map
 
-- ``compute_change_cost`` — estimate physical authoring effort and complexity.
-- ``compute_blast_radius`` — estimate downstream breakage risk and API exposure.
-- ``compute_lift`` — combined effort index (change_cost + blast_radius).
-- ``compute_squeeze_breakdown`` — separate structural debt from capped hygiene noise.
-- ``compute_roi`` — calculate ROI = squeeze / (change_cost + blast_radius) * 10.
-- ``assign_tier`` — classify candidates into Tier A/B/C/D actionability buckets;
-  Tier A needs a named antipattern and a top-quartile ROI percentile, and a
-  metric-only candidate never ranks above Tier C.
-- ``structural_weight`` / ``_finding_points`` — the explicit (indicator, state)
-  weight table; partial is always below violation and metric-only indicators
-  carry low weight because a threshold crossing is weak evidence on its own.
-- ``is_metric_only_candidate`` — a candidate whose whole signal is metric
-  threshold crossings (no code-evidence indicator, no evidence-bearing antipattern).
-- ``roi_percentile`` — share of an origin's candidate population at or below a ROI.
-- ``classify_coupling`` / ``is_coupling_hub`` — split fan-in from fan-out; a hub needs
-  both directions high, or high fan-out outside a data model.
-- ``detect_antipatterns`` — classify architectural and code-health smells.
-- ``is_test_path`` / ``candidate_origin`` — separate test-tier candidates from source.
-- ``node_role`` — resolve a node's role, letting a file inherit its children's majority.
-- ``local_evidence_snapshot`` / ``_values_by_owner`` / ``_owned_results`` — assessment
-  reads each node's own tags and producer keys only, so one finding is scored once
-  at its owner and never at both symbol and file.
-- ``_without_owned_aggregates`` — leave only a file's module-level remainder after
-  its symbol-owned producer entries are scored.
-- ``apply_baseline_to_candidates`` — mark baseline-expected antipatterns and ratchet down.
-- ``assess_repo`` — assess a repository and rank refactoring proposals by ROI and Tier,
-  separately per origin (source and test); symbols are the default scope and
-  ``include_files`` adds file and membrane containers; indicator results are indexed
-  by node once, so each component audit is a lookup rather than a rescan. An optional
-  ``ArtifactCache`` keyed by commit, indicator-config digest and per-file digests
-  reuses a previous report.
-- ``write_assessment`` / ``write_csv_ledger`` — atomic report and ledger artifacts.
-- ``compact_assessment`` / ``compact_fleet_assessment`` — summary-only and top-N
-  projections that preserve the established candidate order.
-- ``walk_fleet`` — assess all matching fleet and tool repositories.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| compute_change_cost estimates physical authoring effort and complexity | assessment.py:compute_change_cost | test_compute_change_cost_and_blast_radius |
+| compute_blast_radius estimates downstream breakage risk and API exposure | assessment.py:compute_blast_radius | test_compute_change_cost_and_blast_radius |
+| compute_lift is combined effort index (change_cost + blast_radius) | assessment.py:compute_lift | test_compute_change_cost_and_blast_radius |
+| compute_squeeze_breakdown separates structural debt from capped hygiene noise | assessment.py:compute_squeeze_breakdown | test_compute_squeeze_breakdown_caps_hygiene_noise, test_compute_squeeze_rewards_structural_debt_and_friction |
+| compute_roi calculates ROI = squeeze / (change_cost + blast_radius) * 10 | assessment.py:compute_roi | test_compute_roi_returns_scaled_ratio |
+| assign_tier classifies candidates into Tier A/B/C/D; Tier A requires named antipattern and top-quartile ROI; metric-only capped at Tier C | assessment.py:assign_tier | test_assign_tier_buckets_candidates_correctly, test_tier_a_requires_an_antipattern_and_a_top_quartile_roi, test_metric_only_candidates_are_capped_at_tier_c_or_d |
+| structural_weight/_finding_points is explicit (indicator, state) weight table; partial below violation; metric-only indicators carry low weight | assessment.py:structural_weight, _finding_points | test_structural_weight_table_is_explicit_ordered_and_complete, test_finding_points_are_severity_aware |
+| is_metric_only_candidate identifies candidates whose whole signal is metric threshold crossings | assessment.py:is_metric_only_candidate | test_metric_only_candidates_are_recognized_from_their_whole_signal |
+| roi_percentile is share of origin's candidate population at or below a ROI | assessment.py:roi_percentile | test_roi_percentile_is_the_share_at_or_below_the_value |
+| classify_coupling/is_coupling_hub splits fan-in from fan-out; hub needs both high or high fan-out outside data model | assessment.py:classify_coupling, is_coupling_hub | test_coupling_split_keeps_direction_and_reserves_hub_for_bottlenecks |
+| detect_antipatterns classifies architectural and code-health smells | assessment.py:detect_antipatterns | test_detect_antipatterns_identifies_architectural_smells, test_detect_antipatterns_identifies_di_and_global_state_coupling |
+| is_test_path/candidate_origin separates test-tier candidates from source | assessment.py:is_test_path, candidate_origin | test_test_path_detection_and_origin, test_source_and_test_candidates_are_tagged_and_ranked_separately |
+| node_role resolves node's role, letting file inherit children's majority | assessment.py:node_role | test_role_tag_round_trips_and_defaults_to_orchestrator (roles.py) |
+| local_evidence_snapshot/_values_by_owner/_owned_results: assessment reads each node's own tags/producer keys only, scoring each finding once at owner | assessment.py:local_evidence_snapshot, _values_by_owner, _owned_results | test_labeled_fixture_scores_each_finding_once_at_its_owner |
+| _without_owned_aggregates leaves only file's module-level remainder after symbol-owned producers scored | assessment.py:_without_owned_aggregates | test_assessment_cache_separates_the_file_scope |
+| apply_baseline_to_candidates marks baseline-expected antipatterns and ratchets down | assessment.py:apply_baseline_to_candidates | test_baseline_expected_is_rendered_and_ratcheted_not_suppressed, test_assess_reads_and_prunes_the_per_repo_baseline |
+| assess_repo assesses repository and ranks refactoring proposals by ROI/Tier per origin; caches under fleet state root | assessment.py:assess_repo | test_repo_assessment_serialization_and_ledger, test_assessment_cache_returns_a_byte_identical_report |
+| write_assessment/write_csv_ledger perform atomic report and ledger artifacts | assessment.py:write_assessment, write_csv_ledger | test_repo_assessment_serialization_and_ledger |
+| compact_assessment/compact_fleet_assessment are summary-only/top-N projections preserving candidate order | assessment.py:compact_assessment, compact_fleet_assessment | test_compact_assessment_filters_without_reordering, test_compact_fleet_assessment_trims_each_tier_list |
+| walk_fleet assesses all matching fleet and tool repositories | assessment.py:walk_fleet | docstring invariant (no automated test) |"""
 
 from __future__ import annotations
 

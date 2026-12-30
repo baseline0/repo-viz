@@ -2,15 +2,13 @@
 
 ## Specification Map
 
-- ``SCHEMA_VERSION`` — the only accepted snapshot schema identifier.
-- ``Node`` — a membrane, file, class or function with metrics and status strip;
-  ``tags`` is the viewer's rolled-up view and ``local_tags`` the node's own evidence.
-- ``Edge`` — an interaction between two nodes with one or more visualization tracks;
-  ``names`` carries the imported symbols of one import statement, canonicalized for
-  a stable JSON round-trip and empty for non-import edges or legacy snapshots.
-- ``Port`` — an aggregated boundary crossing on a specific membrane wall.
-- ``GraphSnapshot`` — the immutable, regenerated artifact consumed by the viewer.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| SCHEMA_VERSION is the only accepted snapshot schema identifier | model.py:SCHEMA_VERSION | test_snapshot_rejects_duplicate_ids_and_dangling_edges |
+| Node represents a membrane/file/class/function with metrics and status strip; tags is viewer's rolled-up view, local_tags is node's own evidence | model.py:Node | test_non_root_node_requires_parent, test_local_tags_round_trip_and_legacy_snapshots_still_load |
+| Edge represents interaction between nodes with visualization tracks; names carries imported symbols canonicalized for stable JSON round-trip | model.py:Edge | test_edge_rejects_self_reference_and_empty_tracks, test_edge_names_are_canonicalized_and_default_empty |
+| Port is an aggregated boundary crossing on a specific membrane wall | model.py:Port | docstring invariant (no automated test) |
+| GraphSnapshot is the immutable, regenerated artifact consumed by the viewer | model.py:GraphSnapshot | test_snapshot_serializes_enums_and_tag_sets |"""
 
 from __future__ import annotations
 

@@ -2,38 +2,19 @@
 
 ## Specification Map
 
-- ``parse_source`` / ``collect_source`` / ``resolve_source`` — pure entry points;
-  they take source text (or an already parsed tree) and never touch the filesystem.
-  ``parse_source`` indexes the shapes declared in that text and accepts an optional
-  repo-wide ``known_symbols`` index so imported calls land on the defining symbol.
-  ``collect_source`` visits a module once and defers its calls; ``resolve_source``
-  finishes them against the symbol index, so parsing a repository needs one parse
-  per file instead of one per pass.
-- ``ParseResult`` — symbol nodes plus leaf edges for one module.
-- ``resolve_from`` — Python relative-import resolution against the containing package.
-- ``_Collector`` — one AST walk that records definitions, imports and pending calls;
-  ``resolve_pending_calls`` resolves them afterwards, so a forward reference
-  (``def a(): b()`` before ``def b``) still creates a call edge. A pending call
-  keeps only the target's shape, never its AST subtree.
-- ``_Collector._import_edge`` — one import edge per (module, line); a ``from x import
-  a, b, c`` statement carries all aliases in ``Edge.names`` instead of repeating an
-  identical edge, while weight stays one per edge.
-- ``_is_type_checking_guard`` / ``_Collector.visit_If`` — imports under
-  ``if TYPE_CHECKING`` are annotation-only and never runtime import edges.
-- ``_dynamic_import_target`` — resolves ``importlib.import_module("x")`` and
-  ``__import__("x")`` string literals to an import edge.
-- ``_BaseReference`` / ``_Collector.index_bases`` — resolved base classes power both
-  inheritance edges and ``super()`` / inherited ``self`` method resolution.
-- ``is_likely_class_instantiation`` — the shared construction probe; a declared data
-  shape, exception or port is never a collaborator.
-- ``function_instantiation_tags`` / ``_class_tags`` / ``_function_tags`` — structural
-  tags, including the ``role:`` tag from ``repo_viz.roles`` (a role describes
-  participation; it never suppresses a finding). A construction finding needs a
-  non-shape callee and no collaborator-typed parameter of its own; ``tight_coupling``
-  also stands alone for a stored I/O attribute.
-- ``_stored_io_attributes`` — ``self.x`` assignments that hold a constructed
-  collaborator or a path used with I/O, the evidence a data class never has.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| parse_source/collect_source/resolve_source are pure entry points; take source text or parsed tree, never touch filesystem; parse_source indexes shapes, accepts optional known_symbols; collect_source visits module once and defers calls; resolve_source finishes against symbol index; one parse per file | parsers/python_ast.py:parse_source, collect_source, resolve_source | test_symbol_fixture_keeps_existing_call_edges_and_adds_symbol_targets, test_attribute_call_on_imported_module_resolves_to_symbol |
+| ParseResult contains symbol nodes plus leaf edges for one module | parsers/python_ast.py:ParseResult | docstring invariant (no automated test) |
+| resolve_from performs Python relative-import resolution against containing package | parsers/python_ast.py:resolve_from | docstring invariant (no automated test) |
+| _Collector is one AST walk recording definitions, imports, pending calls; resolve_pending_calls resolves afterwards so forward references create call edges; pending call keeps only target shape | parsers/python_ast.py:_Collector | test_forward_reference_resolves_after_full_collection |
+| _Collector._import_edge creates one import edge per (module, line); from x import a,b,c carries all aliases in Edge.names; weight stays one per edge | parsers/python_ast.py:_Collector._import_edge | test_parser_merges_imports_resolving_to_the_same_module_and_line |
+| _is_type_checking_guard/_Collector.visit_If: imports under if TYPE_CHECKING are annotation-only, never runtime import edges | parsers/python_ast.py:_is_type_checking_guard, _Collector.visit_If | test_type_checking_imports_do_not_create_runtime_import_edges |
+| _dynamic_import_target resolves importlib.import_module('x') and __import__('x') string literals to import edge | parsers/python_ast.py:_dynamic_import_target | test_dynamic_import_string_literals_create_import_edges |
+| _BaseReference/_Collector.index_bases: resolved base classes power inheritance edges and super()/inherited self method resolution | parsers/python_ast.py:_BaseReference, _Collector.index_bases | docstring invariant (no automated test) |
+| is_likely_class_instantiation is shared construction probe; declared data shape, exception, or port is never a collaborator | parsers/python_ast.py:is_likely_class_instantiation | test_dataclass_construction_is_not_a_collaborator, test_enum_and_typed_dict_constructions_are_not_collaborators, test_exception_construction_is_not_a_collaborator |
+| function_instantiation_tags/_class_tags/_function_tags: structural tags including role: tag from repo_viz.roles (role describes participation, never suppresses finding); construction finding needs non-shape callee and no collaborator-typed parameter; tight_coupling stands alone for stored I/O attribute | parsers/python_ast.py:function_instantiation_tags, _class_tags, _function_tags | test_function_probe_flags_direct_instantiation_without_injection |
+| _stored_io_attributes finds self.x assignments holding constructed collaborator or path used with I/O; evidence a data class never has | parsers/python_ast.py:_stored_io_attributes | docstring invariant (no automated test) |"""
 
 from __future__ import annotations
 

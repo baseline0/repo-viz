@@ -2,13 +2,12 @@
 
 ## Specification Map
 
-- ``resolve`` — dotted ``module:function`` lookup through importlib.
-- ``evaluate`` — run every enabled, trigger-matching indicator over every node.
-- ``_evaluate_one`` — enforce an indicator's time budget with SIGALRM on the main
-  thread; a worker thread runs without a budget because signals are main-thread
-  only, and the caller then owns the deadline.
-- ``write_results`` — atomic write of the derived indicator artifact.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| resolve performs dotted module:function lookup through importlib | indicators/registry.py:resolve | test_resolve_returns_callable |
+| evaluate runs every enabled, trigger-matching indicator over every node | indicators/registry.py:evaluate | test_evaluate_runs_only_enabled_indicators |
+| _evaluate_one enforces indicator's time budget with SIGALRM on main thread; worker thread runs without budget (signals main-thread only); caller owns deadline | indicators/registry.py:_evaluate_one | test_time_budget_is_enforced_on_the_main_thread, test_worker_thread_runs_without_a_signal_budget |
+| write_results performs atomic write of derived indicator artifact | indicators/registry.py:write_results | test_snapshot_round_trip, test_validate_results_checks_version_and_rows |"""
 
 from __future__ import annotations
 

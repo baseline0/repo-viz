@@ -2,9 +2,10 @@
 
 ## Specification Map
 
-- ``authorize`` — returns an error status for protected routes, or None to continue.
-- Probes and static assets are public; every ``/api/*`` route is protected.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| authorize returns error status for protected routes or None to continue | auth.py:authorize | test_mcp_requires_a_key, test_collect_requires_a_key |
+| Probes and static assets are public; every /api/* route is protected | auth.py:authorize (docstring) | test_probes_are_public, test_read_only_key_cannot_post |"""
 
 from __future__ import annotations
 

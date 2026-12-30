@@ -2,13 +2,14 @@
 
 ## Specification Map
 
-- ``EGRESS_SIGNATURES`` — dotted prefixes that move data out of a component.
-- ``SECRET_SOURCES`` — dotted prefixes that read credentials or configuration.
-- ``INGRESS_DECORATORS`` — decorator suffixes that expose a symbol externally.
-- ``INGRESS_REGISTRATIONS`` — route-registration calls that expose a named handler.
-- ``classify_call`` — the single classification entry point used by the parser.
-- ``is_ingress_decorator`` / ``is_ingress_registration`` — the two ingress forms.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| EGRESS_SIGNATURES are dotted prefixes that move data out of a component | classify.py:EGRESS_SIGNATURES | test_http_call_is_data_and_security |
+| SECRET_SOURCES are dotted prefixes that read credentials or configuration | classify.py:SECRET_SOURCES | test_secret_source_is_security_only |
+| INGRESS_DECORATORS are decorator suffixes that expose a symbol externally | classify.py:INGRESS_DECORATORS | test_decorator_recognizes_framework_entry_points |
+| INGRESS_REGISTRATIONS are route-registration calls that expose a named handler | classify.py:INGRESS_REGISTRATIONS | test_registration_recognizes_framework_route_calls |
+| classify_call is the single classification entry point used by the parser | classify.py:classify_call | test_unknown_call_is_plain_control |
+| is_ingress_decorator/is_ingress_registration are the two ingress forms | classify.py:is_ingress_decorator, is_ingress_registration | test_decorator_recognizes_framework_entry_points, test_registration_recognizes_framework_route_calls |"""
 
 from __future__ import annotations
 

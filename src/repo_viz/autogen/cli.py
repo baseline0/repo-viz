@@ -2,9 +2,10 @@
 
 ## Specification Map
 
-- ``generate-endpoints`` / ``check-endpoints`` — just/generated.just from the Typer app.
-- ``gen-api`` / ``check-api`` — src/repo_viz/api_routes_autogen.py from the same app.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| generate-endpoints/check-endpoints are just/generated.just from the Typer app | autogen/cli.py (module) | test_generated_recipes_match_the_typer_app, test_check_endpoints_fails_on_a_stale_file |
+| gen-api/check-api generate src/repo_viz/api_routes_autogen.py from the same app | autogen/cli.py (module) | test_generated_routes_match_the_typer_app, test_generated_routes_have_no_fleet_imports |"""
 
 from __future__ import annotations
 

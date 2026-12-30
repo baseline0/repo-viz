@@ -2,13 +2,13 @@
 
 ## Specification Map
 
-- ``WORKFLOW_AUDIT_SCHEMA`` — versioned JSON schema identifier (``repo-viz/workflow-audit@1``).
-- ``PavedRoadCommand`` / ``DeFactoCaller`` / ``WorkflowFinding`` / ``WorkflowAuditReport`` —
-  Pydantic v2 models (``extra="forbid"``) for the workflow-audit artifact.
-- ``audit_workflow_files`` — pure in-memory analyzer over repo-relative file contents.
-- ``audit_workflows`` — filesystem entrypoint scanning a repository checkout.
-- ``render_workflow_audit_markdown`` — concise Markdown summary for humans and PRs.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| WORKFLOW_AUDIT_SCHEMA is versioned JSON schema identifier (repo-viz/workflow-audit@1) | workflow_audit.py:WORKFLOW_AUDIT_SCHEMA | test_models_forbid_extra_fields_and_emit_schema |
+| PavedRoadCommand/DeFactoCaller/WorkflowFinding/WorkflowAuditReport are Pydantic v2 models (extra=forbid) for workflow-audit artifact | workflow_audit.py:PavedRoadCommand, DeFactoCaller, WorkflowFinding, WorkflowAuditReport | test_models_forbid_extra_fields_and_emit_schema |
+| audit_workflow_files is pure in-memory analyzer over repo-relative file contents | workflow_audit.py:audit_workflow_files | test_detects_unpaved_workflow_and_split_brain, test_detects_orphan_paved_road_and_respects_test_refs |
+| audit_workflows is filesystem entrypoint scanning a repository checkout | workflow_audit.py:audit_workflows | test_detects_role_drift_and_fragile_paved_road |
+| render_workflow_audit_markdown produces concise Markdown summary for humans and PRs | workflow_audit.py:render_workflow_audit_markdown | test_render_markdown_and_cli_invocation |"""
 
 from __future__ import annotations
 

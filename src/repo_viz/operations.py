@@ -2,8 +2,9 @@
 
 ## Specification Map
 
-- ``collect_metrics`` — build a snapshot, run producers, evaluate indicators, write artifacts.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| collect_metrics builds snapshot, runs producers, evaluates indicators, writes artifacts | operations.py:collect_metrics | test_collect_metrics_uses_the_target_override |"""
 
 from __future__ import annotations
 

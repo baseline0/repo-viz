@@ -2,10 +2,11 @@
 
 ## Specification Map
 
-- ``CollectionJob`` — one validated description of a collection run.
-- ``TargetThresholds`` — threshold overrides keyed by target and indicator.
-- ``load_target_thresholds`` — read overrides from an indicator TOML file.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| CollectionJob is one validated description of a collection run | collection.py:CollectionJob | test_collection_job_validates_trigger_days_and_target |
+| TargetThresholds holds threshold overrides keyed by target and indicator | collection.py:TargetThresholds | test_target_thresholds_merge_only_for_matching_indicator |
+| load_target_thresholds reads overrides from an indicator TOML file | collection.py:load_target_thresholds | test_load_target_thresholds_reads_optional_table |"""
 
 from __future__ import annotations
 

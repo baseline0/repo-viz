@@ -2,25 +2,14 @@
 
 ## Specification Map
 
-- ``build_snapshot_from_sources`` — deterministic and hermetic; the unit-tested core.
-  A file's churn is inherited by its symbols, so every node reports the churn of
-  the file that changed, not zero. It parses each file once: collection visits the
-  module and then calls resolve against the per-checkout symbol index, so an
-  imported name lands on its defining symbol. ``checkouts`` names a workspace
-  root's checkouts: module and symbol identity are then resolved per checkout,
-  one checkout at a time so peak memory follows the largest checkout, while node
-  ids and churn paths stay workspace-relative.
-- ``_symbol_index`` — per checkout, fully dotted Python name to symbol node id.
-- ``source_identity`` — HEAD for a checkout; a workspace root that is not itself a
-  repository reports its checkouts as sorted ``name@sha`` pairs, comma-joined (a
-  checkout with no commit is ``name@unborn``), so ``source_commit`` is non-empty
-  and deterministic for a workspace.
-- ``churn_counts`` — reads tracked-file touches in the window from a checkout, a
-  subdirectory (paths stay relative to it) or a workspace of checkouts (prefixed).
-- ``build_snapshot`` — reads tracked files and git churn from a real checkout or
-  workspace root, and records the workspace's checkout scoping and source identity.
-- ``write_snapshot`` — atomic write of the derived JSON artifact.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| build_snapshot_from_sources is deterministic and hermetic; unit-tested core; file churn inherited by symbols; parses each file once; per-checkout symbol index; workspace-relative node ids | snapshot.py:build_snapshot_from_sources | test_snapshot_is_deterministic_for_identical_inputs, test_symbols_inherit_the_enclosing_file_churn |
+| _symbol_index maps fully dotted Python name to symbol node id per checkout | snapshot.py:_symbol_index | test_cross_checkout_imports_never_bind_to_the_other_checkout |
+| source_identity is HEAD for a checkout; workspace root reports checkouts as sorted name@sha pairs; unborn checkouts as name@unborn | snapshot.py:source_identity | test_workspace_source_commit_is_sorted_checkout_heads_and_stable |
+| churn_counts reads tracked-file touches in window from checkout/subdirectory/workspace with relative paths | snapshot.py:churn_counts | test_churn_paths_stay_relative_to_a_subdirectory, test_churn_sums_workspace_checkouts_under_their_names |
+| build_snapshot reads tracked files and git churn from real checkout/workspace, records checkout scoping and source identity | snapshot.py:build_snapshot | test_a_checkout_inside_a_workspace_matches_assessing_it_alone |
+| write_snapshot performs atomic write of derived JSON artifact | snapshot.py:write_snapshot | test_snapshot_has_versioned_consistent_graph |"""
 
 from __future__ import annotations
 

@@ -2,10 +2,11 @@
 
 ## Specification Map
 
-- ``JsonOption`` — the single ``--json`` flag shared by every command.
-- ``CommandOutput`` — accumulates human lines and a JSON-serializable data object.
-- ``command_output`` — prints either the lines or exactly one JSON object.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| JsonOption is the single --json flag shared by every command | output.py:JsonOption | docstring invariant (no automated test) |
+| CommandOutput accumulates human lines and a JSON-serializable data object | output.py:CommandOutput | docstring invariant (no automated test) |
+| command_output prints either the lines or exactly one JSON object | output.py:command_output | docstring invariant (no automated test) |"""
 
 from __future__ import annotations
 

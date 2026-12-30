@@ -5,23 +5,16 @@ higher is better, a value at or below the low/high break-even takes the worse st
 
 ## Specification Map
 
-- ``security`` / ``boundary`` — qualitative tag-based evaluators.
-- ``complexity`` / ``churn`` — quantitative threshold evaluators.
-- ``coupling`` — fan-in plus fan-out; the optional ``public_symbols`` /
-  ``private_symbols`` producer distinguishes an ordinary import from a reach
-  into another module's internals (private imports set a partial floor).
-- ``hygiene`` / ``sentinel`` — typing and structural-smell evaluators. ``sentinel``
-  treats DI tags as symbol-owned: a file or membrane never inherits them, and a
-  class the repo-wide shape index calls data, an exception or a port is exempt.
-- ``coverage`` — optional evaluator; returns ``na`` unless coverage data is supplied.
-- ``_node_path`` / ``_churn_for`` / ``_produced`` — resolve a symbol to its
-  enclosing file for producers that report file-wide aggregates; the node, path
-  and churn lookups are memoized on the evaluation context, never rescanned.
-- ``arch_drift`` — cross-boundary aggregate edges for a membrane and its
-  descendants; the child and aggregate-edge indexes are memoized on the context.
-- ``_produced_owned`` — exact-node lookup for symbol-owned producers; a symbol
-  never inherits its file's aggregate (used by ``exception_swallow``).
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| security/boundary are qualitative tag-based evaluators | indicators/builtin.py:security, boundary | test_security_uses_explicit_tags |
+| complexity/churn are quantitative threshold evaluators | indicators/builtin.py:complexity, churn | test_complexity_thresholds, test_churn_respects_change_set |
+| coupling is fan-in plus fan-out; public_symbols/private_symbols producer distinguishes ordinary import from reach into internals (private imports set partial floor) | indicators/builtin.py:coupling | test_coupling_distinguishes_public_from_private_imports |
+| hygiene/sentinel are typing and structural-smell evaluators; sentinel treats DI tags as symbol-owned; file/membrane never inherits; repo shape index exempts data/exception/port classes | indicators/builtin.py:hygiene, sentinel | test_hygiene_and_sentinel_distinguish_absence_from_pass, test_sentinel_does_not_charge_inherited_di_tags_to_a_file, test_sentinel_exempts_repo_shape_classes |
+| coverage is optional evaluator; returns na unless coverage data supplied | indicators/builtin.py:coverage | test_coverage_is_na_without_data |
+| _node_path/_churn_for/_produced resolve symbol to enclosing file for producers reporting file-wide aggregates; memoized on context, never rescanned | indicators/builtin.py:_node_path, _churn_for, _produced | docstring invariant (no automated test) |
+| arch_drift evaluates cross-boundary aggregate edges for membrane and descendants; child and aggregate-edge indexes memoized on context | indicators/builtin.py:arch_drift | docstring invariant (no automated test) |
+| _produced_owned does exact-node lookup for symbol-owned producers; symbol never inherits file's aggregate (used by exception_swallow) | indicators/builtin.py:_produced_owned | test_symbol_never_inherits_the_file_aggregate |"""
 
 from __future__ import annotations
 

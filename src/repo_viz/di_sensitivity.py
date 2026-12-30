@@ -2,17 +2,12 @@
 
 ## Specification Map
 
-- ``analyze_source`` — pure entry point; parses source text, never reads files or
-  executes the analysed code.
-- ``DIEvidence`` — one scored symbol site with construction and injection evidence.
-- ``DISensitivityReport`` — module findings plus the ports declared in the source.
-
-This module refines the coarse ``uninjected_dependency`` tag emitted by
-``repo_viz.parsers.python_ast``. It is deliberately not wired into ``parse_source``:
-adding a tag would change emitted graph content, which is an owner decision. The
-existing tag helpers stay the single declared source for what counts as a concrete
-instantiation; this module only adds port detection and an evidence score.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| analyze_source is pure entry point; parses source text, never reads files or executes code | di_sensitivity.py:analyze_source | test_direct_instantiation_in_domain_service_is_an_opportunity |
+| DIEvidence is one scored symbol site with construction and injection evidence | di_sensitivity.py:DIEvidence | test_multiple_distinct_instantiations_increase_the_score |
+| DISensitivityReport is module findings plus ports declared in source | di_sensitivity.py:DISensitivityReport | test_union_annotation_and_known_ports_are_resolved |
+| Module refines uninjected_dependency tag from parsers.python_ast; deliberately not wired into parse_source; owner decision to add tag | di_sensitivity.py (module docstring) | docstring invariant (no automated test) |"""
 
 from __future__ import annotations
 

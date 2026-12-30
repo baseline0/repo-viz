@@ -2,11 +2,10 @@
 
 ## Specification Map
 
-- ``status_for`` — pure rule table turning tags and complexity into five slot states.
-- ``rollup_status`` — union tags/max complexity from descendants for the viewer's
-  status strip, while recording each node's own tags in ``Node.local_tags`` so
-  assessment can read node-local evidence.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| status_for is pure rule table turning tags and complexity into five slot states | status.py:status_for | test_secret_tag_is_a_security_violation, test_complexity_thresholds_drive_efficiency_slot |
+| rollup_status unions tags/max complexity from descendants for viewer's status strip; records node's own tags in Node.local_tags | status.py:rollup_status | test_tags_bubble_from_symbol_to_membrane |"""
 
 from __future__ import annotations
 
