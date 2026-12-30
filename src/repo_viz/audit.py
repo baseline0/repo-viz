@@ -2,16 +2,12 @@
 
 ## Specification Map
 
-- ``audit_component`` — pure function; no filesystem, network or model calls. It
-  accepts the flat result tuple or a per-node index, so auditing many nodes never
-  rescans every result.
-- ``AuditReport`` — the versioned artifact shown in the viewer and used by dispatch.
-- ``AuditFinding.expected_for_role`` — a finding stays in the report; this flag only
-  says a role classifier considers it ordinary (never a suppression).
-- ``suggest_action`` — derive the action text from the finding's own evidence: the
-  first ``path:line code`` locator, the owning symbol, or the measured count.
-  ``ACTIONS`` remains the fallback for indicators without structured evidence.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| audit_component is pure function; no filesystem/network/model calls; accepts flat result tuple or per-node index | audit.py:audit_component | test_audit_collects_only_degraded_findings |
+| AuditReport is the versioned artifact shown in viewer and used by dispatch | audit.py:AuditReport | test_shared_work_item_request_matches_the_direct_assembly |
+| AuditFinding.expected_for_role marks finding as ordinary for role; never suppresses | audit.py:AuditFinding.expected_for_role | test_shared_context_preserves_trigger_changes_and_producer_values |
+| suggest_action derives action text from finding's own evidence: path:line locator, owning symbol, measured count; ACTIONS fallback | audit.py:suggest_action | test_actions_name_the_locator_symbol_and_measured_coupling |"""
 
 from __future__ import annotations
 

@@ -2,14 +2,13 @@
 
 ## Specification Map
 
-- ``canonical_digest`` — sha256 of compact, key-sorted canonical JSON, with the artifact's own digest omitted.
-- ``canonical_config_digest`` — the same digest rule applied to parsed indicator config TOML.
-- ``build_review_digest_bundle`` — read graph/indicator/optional audit/config artifacts and compose a report.
-- ``ReviewDigestBundle`` — the read-only ``repo-viz/review-digests@1`` report emitted by the CLI.
-
-Volatile timestamps are excluded from digests, never from the source artifacts. The exclusion set is
-``analyzed_at`` for graphs, ``results[*].computed_at`` for indicator rows and ``created_at`` for audits.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| canonical_digest produces SHA-256 of compact key-sorted canonical JSON excluding artifact's own digest | ADR-001 § Specification Map (model.py, snapshot.py) | test_canonical_digest_follows_the_adr_rule |
+| canonical_config_digest applies same digest rule to parsed indicator config TOML | review_digests.py:canonical_config_digest | test_canonical_digest_follows_the_adr_rule |
+| build_review_digest_bundle reads graph/indicator/audit/config artifacts and composes report | review_digests.py:build_review_digest_bundle | test_report_records_paths_commits_trigger_config_and_exclusions |
+| ReviewDigestBundle is the read-only repo-viz/review-digests@1 report emitted by CLI | review_digests.py:ReviewDigestBundle | test_review_digests_cli_is_read_only_and_emits_one_json_object |
+| Volatile timestamps excluded from digests: analyzed_at, results[*].computed_at, created_at | ADR-001 § Specification Map (volatile timestamps excluded) | test_equal_digests_when_only_volatile_fields_differ |"""
 
 from __future__ import annotations
 

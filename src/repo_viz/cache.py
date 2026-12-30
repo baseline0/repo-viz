@@ -7,16 +7,13 @@ previous entry intact.
 
 ## Specification Map
 
-- ``state_root`` — resolve ``FLEET_STATE_DIR``, ``XDG_STATE_HOME/fleet`` or
-  ``~/.local/state/fleet`` following the fleet state-root convention.
-- ``default_cache_dir`` — ``REPO_VIZ_CACHE_DIR`` override or the state root's
-  ``repo-viz/cache`` namespace.
-- ``open_cache`` — build a cache, or ``None`` when caching is disabled.
-- ``digest_bytes`` / ``digest_text`` / ``digest_file`` / ``digest_json`` —
-  stable SHA-256 keys; JSON is canonicalized before hashing.
-- ``ArtifactCache`` — namespaced JSON entries with hit/miss counters and atomic
-  writes; a corrupt or schema-mismatched entry is a miss, never an error.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| state_root resolves FLEET_STATE_DIR, XDG_STATE_HOME/fleet, or ~/.local/state/fleet following fleet state-root convention | cache.py:state_root | test_state_root_follows_the_fleet_convention |
+| default_cache_dir is REPO_VIZ_CACHE_DIR override or state root's repo-viz/cache namespace | cache.py:default_cache_dir | test_default_cache_dir_respects_its_override |
+| open_cache builds a cache, or None when caching is disabled | cache.py:open_cache | test_cache_round_trip_counts_hits_and_misses |
+| digest_bytes/digest_text/digest_file/digest_json are stable SHA-256 keys; JSON canonicalized before hashing | cache.py:digest_bytes, digest_text, digest_file, digest_json | test_digests_are_stable_and_distinguish_content |
+| ArtifactCache is namespaced JSON entries with hit/miss counters and atomic writes; corrupt/schema-mismatched entry is miss, never error | cache.py:ArtifactCache | test_cache_rejects_corrupt_and_foreign_entries, test_cache_round_trip_counts_hits_and_misses |"""
 
 from __future__ import annotations
 

@@ -2,19 +2,14 @@
 
 ## Specification Map
 
-- ``cyclomatic`` — branch count over an AST statement list; ``match`` cases and
-  ``try``/``try*`` handlers are branches.
-- ``cognitive_complexity`` — nesting-aware score over an AST node or statement
-  list; ``match`` cases, guards and ``try*`` blocks follow ``if`` and ``try``.
-- ``loc`` — physical lines occupied by an AST node.
-- ``fan_counts`` — in/out degree per node from the leaf edge set.
-- ``ShapeKind`` / ``ShapeIndex`` — the same-repo shape vocabulary: a class that is
-  a data record, a port or an exception is not a collaborator to construct.
-- ``classify_class_shape`` / ``build_shape_index`` / ``shape_index_from_tree`` /
-  ``shape_index_from_source`` — declaration evidence (dataclass, Pydantic, Enum,
-  TypedDict, NamedTuple, Protocol, exception bases) plus stdlib/common model
-  suffixes for names declared outside the scanned sources; the tree variant lets
-  a caller that already parsed a module index its shapes without parsing again.
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| cyclomatic computes branch count over AST statement list; match cases and try/try* handlers are branches | metrics.py:cyclomatic | test_five_case_match_is_a_five_way_dispatch |
+| cognitive_complexity computes nesting-aware score over AST node/statement list; match cases, guards, try* blocks follow if and try | metrics.py:cognitive_complexity | test_flat_match_is_cheaper_than_nested_ifs_cognitively, test_match_guards_add_one_condition_each, test_except_star_handlers_score_like_except_handlers |
+| loc computes physical lines occupied by AST node | metrics.py:loc | docstring invariant (no automated test) |
+| fan_counts computes in/out degree per node from leaf edge set | metrics.py:fan_counts | docstring invariant (no automated test) |
+| ShapeKind/ShapeIndex is same-repo shape vocabulary: data record/port/exception class is not a collaborator | metrics.py:ShapeKind, ShapeIndex | docstring invariant (no automated test) |
+| classify_class_shape/build_shape_index/shape_index_from_tree/shape_index_from_source extract declaration evidence (dataclass, Pydantic, Enum, TypedDict, NamedTuple, Protocol, exception bases) plus stdlib suffixes; tree variant avoids re-parsing | metrics.py:classify_class_shape, build_shape_index, shape_index_from_tree, shape_index_from_source | test_declared_shapes_are_indexed_by_kind, test_build_shape_index_tolerates_unparseable_sources, test_classify_reads_base_suffix_not_just_the_name |
 """
 
 from __future__ import annotations

@@ -6,11 +6,12 @@ entries are reported and dropped by the ratchet, so the baseline can only shrink
 
 ## Specification Map
 
-- ``BaselineEntry`` / ``FalsePositiveBaseline`` — the keyed entries and their container.
-- ``parse_baseline`` / ``load_baseline`` / ``render_baseline`` / ``write_baseline`` — TOML round trip.
-- ``evaluate_baseline`` — match observed keys, report expired and stale entries, ratchet down.
-- ``BaselineOutcome`` — matched, expired, stale and the pruned baseline.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| BaselineEntry/FalsePositiveBaseline are the keyed entries and their container | baseline.py:BaselineEntry, FalsePositiveBaseline | test_parse_requires_key_reason_and_expiry |
+| parse_baseline/load_baseline/render_baseline/write_baseline perform TOML round trip | baseline.py:parse_baseline, load_baseline, render_baseline, write_baseline | test_render_round_trips_and_write_is_atomic |
+| evaluate_baseline matches observed keys, reports expired and stale entries, ratchets down | baseline.py:evaluate_baseline | test_evaluate_marks_expected_reports_expired_and_ratchets_stale |
+| BaselineOutcome is matched, expired, stale and the pruned baseline | baseline.py:BaselineOutcome | test_empty_baseline_is_valid_and_matches_nothing |"""
 
 from __future__ import annotations
 

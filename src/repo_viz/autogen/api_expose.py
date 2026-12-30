@@ -2,10 +2,10 @@
 
 ## Specification Map
 
-- ``expose`` — marks a Typer callback as an unsecured API route; auth is enforced
-  centrally by the FastAPI middleware, not per route.
-- ``EXPOSE_DECORATOR_NAMES`` / ``EXPOSED_KEYS`` — constants the AST generator reads.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| expose marks a Typer callback as unsecured API route; auth enforced centrally by FastAPI middleware | autogen/api_expose.py:expose | test_generated_routes_match_the_typer_app |
+| EXPOSE_DECORATOR_NAMES/EXPOSED_KEYS are constants the AST generator reads | autogen/api_expose.py:EXPOSE_DECORATOR_NAMES, EXPOSED_KEYS | test_generated_routes_have_no_fleet_imports |"""
 
 from __future__ import annotations
 

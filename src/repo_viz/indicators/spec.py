@@ -2,10 +2,11 @@
 
 ## Specification Map
 
-- ``Indicator`` — a visual slot bound to a dotted evaluator function.
-- ``IndicatorConfig`` — the parsed, validated configuration file.
-- ``Evaluation`` / ``IndicatorResult`` — evaluator output and its stored form.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| Indicator is a visual slot bound to a dotted evaluator function | indicators/spec.py:Indicator | test_indicator_rejects_unknown_glyph_and_missing_color |
+| IndicatorConfig is the parsed, validated configuration file | indicators/spec.py:IndicatorConfig | test_config_filters_by_trigger_and_serializes, test_config_rejects_duplicate_ids_and_positions |
+| Evaluation/IndicatorResult is evaluator output and its stored form | indicators/spec.py:Evaluation, IndicatorResult | test_arc_degrees_and_span_limit |"""
 
 from __future__ import annotations
 

@@ -2,29 +2,17 @@
 
 ## Specification Map
 
-- ``module_dotted`` — repo-relative path to importable dotted module name.
-- ``checkout_of`` — checkout name owning a workspace-relative path, or the empty
-  string for a plain repository; a top-level directory that is not a checkout is
-  never mistaken for one.
-- ``module_identity`` — checkout-relative dotted module name and containing package
-  parts for a path. Module identity is per checkout (``alpha/pkg/core.py`` is
-  ``pkg.core``) while node ids stay workspace-relative.
-- ``module_index`` — checkout to dotted module name to file node id. The index is
-  per checkout, so the same package name in two checkouts stays two entries and an
-  import can never cross-bind between them.
-- ``build_hierarchy`` — root, directory membranes and file cells from tracked paths;
-  rejects paths that are not repository-relative instead of building an empty node.
-- ``list_python_files`` — tracked ``*.py`` files, ignoring whatever git ignores.
-  A workspace root that is not itself a repository contributes the files of its
-  repository checkouts (symlinks followed), skipping non-repository entries and
-  checkouts with no Python files; with nothing to contribute it raises
-  ``NotARepositoryError`` naming the root.
-- ``repository_checkouts`` — immediate child directories that are repository checkouts.
-- ``checkout_names`` — the checkout names of a workspace root, empty for a single
-  repository, so callers can scope module identity without re-deciding the layout.
-- ``NotARepositoryError`` — clear diagnostic for a target that is neither a
-  repository nor a workspace of repository checkouts.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| module_dotted converts repo-relative path to importable dotted module name | discovery.py:module_dotted | test_module_identity_strips_only_a_known_checkout_prefix |
+| checkout_of returns checkout name owning workspace-relative path or empty string for plain repo; non-checkout top-level dir never mistaken | discovery.py:checkout_of | test_workspace_root_reads_symlinked_checkouts_and_skips_non_repos |
+| module_identity returns checkout-relative dotted module name and package parts; per checkout; node ids workspace-relative | discovery.py:module_identity | test_module_index_is_per_checkout |
+| module_index maps checkout to dotted module name to file node id; per checkout so same package in two checkouts stays separate | discovery.py:module_index | test_module_index_is_per_checkout |
+| build_hierarchy builds root/directory membranes/file cells from tracked paths; rejects non-repository-relative paths | discovery.py:build_hierarchy | test_hierarchy_rejects_absolute_paths_instead_of_empty_nodes, test_workspace_root_builds_a_snapshot_without_empty_nodes |
+| list_python_files returns tracked *.py files ignoring git ignores; workspace root contributes checkout files via symlinks; raises NotARepositoryError if nothing to contribute | discovery.py:list_python_files | test_workspace_root_reads_symlinked_checkouts_and_skips_non_repos |
+| repository_checkouts returns immediate child directories that are repository checkouts | discovery.py:repository_checkouts | test_workspace_root_reads_symlinked_checkouts_and_skips_non_repos |
+| checkout_names returns checkout names of workspace root, empty for single repository | discovery.py:checkout_names | test_workspace_root_reads_symlinked_checkouts_and_skips_non_repos |
+| NotARepositoryError is clear diagnostic for target that is neither repo nor workspace of checkouts | discovery.py:NotARepositoryError | test_non_repository_root_reports_a_clear_diagnostic |"""
 
 from __future__ import annotations
 

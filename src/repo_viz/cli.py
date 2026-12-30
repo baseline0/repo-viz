@@ -2,19 +2,16 @@
 
 ## Specification Map
 
-- ``analyze`` — build and atomically write a graph snapshot for a checkout.
-- ``summary`` — print counts from a snapshot.
-- ``evaluate_indicators`` — run configured evaluators with optional producers.
-- ``check_indicators`` — validate config and resolve every evaluator target.
-- ``assess`` / ``assess_fleet`` — ROI-ranked refactoring candidates, filterable to
-  source with ``--source-only``; ``assess`` can ratchet a baseline with ``--baseline-prune``.
-  ``--summary-only`` and ``--top`` compact the payload, and both commands cache
-  under the fleet state root unless ``--no-cache`` is given.
-- ``review_digests`` — emit canonical review digests for stored structural artifacts.
-- ``workflows`` — audit paved-road CLIs, de facto callers, and workflow drift.
-- ``config_env_graph`` — static-only host-config contention and env-var coupling graph.
-- ``serve`` — block on the built viewer's static server.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| analyze builds and atomically writes a graph snapshot for a checkout | cli.py:analyze | test_analyze_writes_a_versioned_snapshot |
+| summary prints counts from a snapshot | cli.py:summary | test_summary_prints_counts |
+| evaluate_indicators runs configured evaluators with optional producers | cli.py:evaluate_indicators | test_indicators_use_the_repo_producer |
+| check_indicators validates config and resolves every evaluator target | cli.py:check_indicators | test_check_indicators_resolves_compute_targets |
+| assess/assess_fleet produces ROI-ranked refactoring candidates; --source-only, --baseline-prune, --summary-only, --top, cache under fleet state root | cli.py:assess, assess_fleet | test_audit_and_work_item_commands, test_assess_summary_only_and_top_flags |
+| review_digests emits canonical review digests for stored structural artifacts | cli.py:review_digests | test_review_digests_cli_is_read_only_and_emits_one_json_object |
+| workflows audits paved-road CLIs, de facto callers, and workflow drift | cli.py:workflows | test_render_markdown_and_cli_invocation |
+| serve blocks on built viewer's static server | cli.py:serve | test_probes_and_artifacts (integration) |"""
 
 from __future__ import annotations
 

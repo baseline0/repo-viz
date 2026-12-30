@@ -2,11 +2,11 @@
 
 ## Specification Map
 
-- ``build_calibration_report`` — pure function over a snapshot and stored indicator results.
-- The sample is deterministic for a given seed and stratified by each node's primary
-  (violation-first) indicator, so a human labeling pass covers every driver, not just the loudest.
-- Labels are human-supplied after the fact; this module never assigns one.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| build_calibration_report is a pure function over snapshot and stored indicator results | calibrate.py:build_calibration_report | test_report_counts_drivers_and_single_indicator_nodes |
+| Sample is deterministic for a given seed and stratified by each node's primary (violation-first) indicator | ADR-007 § Decision (stratified deterministic sampling) | test_sample_is_capped_stratified_and_deterministic |
+| Labels are human-supplied after the fact; this module never assigns one | calibrate.py:build_calibration_report (docstring) | docstring invariant (no automated test) |"""
 
 from __future__ import annotations
 

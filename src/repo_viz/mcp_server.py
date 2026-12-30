@@ -2,9 +2,10 @@
 
 ## Specification Map
 
-- ``build_server`` — MCPServer with read tools always and write tools only with ``allow_write``.
-- ``app`` — stdio Typer entry point (`repo-viz-mcp`).
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| build_server creates MCPServer with read tools always and write tools only with allow_write | mcp_server.py:build_server | test_default_tool_list_is_read_only, test_opt_in_adds_only_the_writing_tools |
+| app is stdio Typer entry point (repo-viz-mcp) | mcp_server.py:app | test_serve_exposes_allow_write |"""
 
 from __future__ import annotations
 

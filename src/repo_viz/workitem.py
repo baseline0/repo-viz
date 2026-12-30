@@ -2,9 +2,10 @@
 
 ## Specification Map
 
-- ``build_work_item_payload`` — pure function; never writes to the canonical queue.
-- ``write_work_item`` — writes JSON and a canonical-shape YAML draft to a scratch/data directory.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| build_work_item_payload is a pure function that never writes to the canonical queue | workitem.py:build_work_item_payload | test_work_item_payload_is_unauthorized_and_bounded |
+| write_work_item writes JSON and canonical-shape YAML draft to scratch/data directory | workitem.py:write_work_item | test_shared_work_item_request_matches_the_direct_assembly |"""
 
 from __future__ import annotations
 

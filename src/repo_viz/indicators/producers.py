@@ -2,26 +2,16 @@
 
 ## Specification Map
 
-- ``satd_from_source`` — pure tokenize-based counter of debt markers in comments.
-- ``satd_counts`` — maps repo-relative file paths to marker counts.
-- ``blocking_persistence_from_source`` — bounded, scope-local detector for blocking persistence.
-- ``scan_exception_swallow`` — static ES001-ES004 findings; each carries the
-  owning node id, not just the enclosing file.
-- ``count_exception_swallow`` / ``locate_exception_swallow`` — file aggregates
-  plus one entry per owning symbol, so a handler is not stamped on its siblings.
-- ``symbol_visibility_from_source`` / ``symbol_visibility_counts`` — imported
-  symbol names split into public and private (a leading underscore is private),
-  exposed as ``public_symbols`` / ``private_symbols`` so coupling can tell an
-  ordinary public import from a reach into another module's internals.
-- ``shape_index_from_source`` / ``shape_index_slice`` — the same-repo shape index:
-  class name to data/exception/port classification, merged across every file so the
-  sentinel can tell a constructed collaborator from a constructed record.
-- ``collect_values`` — merge every producer's map for one checkout; each file is
-  read and parsed once and its source and AST are shared by every per-file
-  producer. With an ``ArtifactCache`` each file's slices are keyed by its content
-  digest and reused across runs, while the repository-wide co-change map is
-  recomputed.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| satd_from_source is pure tokenize-based counter of debt markers in comments | indicators/producers.py:satd_from_source | test_satd_counts_comments_but_not_strings |
+| satd_counts maps repo-relative file paths to marker counts | indicators/producers.py:satd_counts | test_satd_uses_file_path_for_symbol_nodes |
+| blocking_persistence_from_source is bounded scope-local detector for blocking persistence | indicators/producers.py:blocking_persistence_from_source | test_busy_budget_is_scoped_to_its_connect_and_scope, test_async_handler_and_unbounded_retry_are_detected |
+| scan_exception_swallow produces static ES001-ES004 findings; each carries owning node id, not just enclosing file | indicators/producers.py:scan_exception_swallow | test_scan_attributes_handler_to_owning_symbol, test_scan_attributes_module_level_handler_to_file |
+| count_exception_swallow/locate_exception_swallow produce file aggregates plus one entry per owning symbol so handler not stamped on siblings | indicators/producers.py:count_exception_swallow, locate_exception_swallow | test_one_handler_does_not_stamp_sibling_symbols, test_symbol_never_inherits_the_file_aggregate |
+| symbol_visibility_from_source/symbol_visibility_counts split imported symbol names into public/private (leading underscore = private); exposed as public_symbols/private_symbols for coupling | indicators/producers.py:symbol_visibility_from_source, symbol_visibility_counts | test_symbol_visibility_counts_public_and_private_imports, test_symbol_visibility_records_observed_zero |
+| shape_index_from_source/shape_index_slice is same-repo shape index: class name to data/exception/port classification, merged across files so sentinel distinguishes constructed collaborator from record | indicators/producers.py:shape_index_from_source, shape_index_slice | test_shape_index_merges_across_files_with_precedence |
+| collect_values merges every producer's map for one checkout; each file read/parsed once, source and AST shared by per-file producers; with ArtifactCache, file slices keyed by content digest and reused; co-change map recomputed | indicators/producers.py:collect_values | test_collect_values_reuses_per_file_slices, test_collect_values_includes_test_smells |"""
 
 from __future__ import annotations
 

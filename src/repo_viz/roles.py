@@ -6,11 +6,12 @@ Findings are never suppressed; they are marked ``expected_for_role``.
 
 ## Specification Map
 
-- ``NodeRole`` — the five roles a node can carry.
-- ``ROLE_TAG_PREFIX`` / ``role_tag`` / ``role_from_tags`` — how a role travels on a node.
-- ``function_role`` / ``class_role`` — AST-evidence classifiers used by the parser.
-- ``EXPECTED_FINDINGS_BY_ROLE`` / ``is_expected_for_role`` — findings stay; they are marked.
-"""
+| Rule or Invariant | Authority | Enforcement |
+|---|---|---|
+| NodeRole is the five roles a node can carry | roles.py:NodeRole | test_role_tag_round_trips_and_defaults_to_orchestrator |
+| ROLE_TAG_PREFIX/role_tag/role_from_tags is how a role travels on a node | roles.py:ROLE_TAG_PREFIX, role_tag, role_from_tags | test_role_tag_round_trips_and_defaults_to_orchestrator |
+| function_role/class_role are AST-evidence classifiers used by the parser | roles.py:function_role, class_role | test_data_model_class_from_decorator_and_field_shape, test_class_roles_cover_composition_data_and_adapters |
+| EXPECTED_FINDINGS_BY_ROLE/is_expected_for_role: findings stay; they are marked (never suppressed) | roles.py:EXPECTED_FINDINGS_BY_ROLE, is_expected_for_role | test_expected_findings_are_marked_per_role_never_suppressed |"""
 
 from __future__ import annotations
 
