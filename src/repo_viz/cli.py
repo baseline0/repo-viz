@@ -427,6 +427,35 @@ def workflows(
     return payload
 
 
+@app.command("justfile-audit")
+def justfile_audit_cmd(
+    repo: Path = typer.Option(..., "--repo", help="Repository checkout containing a justfile to audit"),
+    output_format: str = typer.Option("markdown", "--format", help="Output format: markdown or json"),
+    out: str = typer.Option("", "--out", help="Optional output file path"),
+    json_output: bool = JsonOption,
+) -> dict[str, Any]:
+    """Optional evaluation: audit a repo's justfile for duplicates, naming, docs, and lifecycle coverage."""
+    from repo_viz.justfile_audit import audit_justfile, render_justfile_audit_markdown
+
+    if output_format not in {"markdown", "json"}:
+        raise typer.BadParameter("format must be markdown or json")
+
+    emit_json = json_output or output_format == "json"
+    payload = audit_justfile(Path(repo))
+    rendered_md = render_justfile_audit_markdown(payload)
+    if out:
+        out_path = Path(out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n" if emit_json else rendered_md,
+            encoding="utf-8",
+        )
+    with command_output(emit_json) as out_stream:
+        out_stream.echo(rendered_md)
+        out_stream.data = payload
+    return payload
+
+
 @app.command("config-env-graph")
 def config_env_graph(
     repo: Path = typer.Option(..., "--repo", help="Repository checkout to scan"),
