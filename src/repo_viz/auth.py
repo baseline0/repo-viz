@@ -1,10 +1,4 @@
-"""Constant-time API authentication for the repo-viz service.
-
-## Specification Map
-
-- ``authorize`` — returns an error status for protected routes, or None to continue.
-- Probes and static assets are public; every ``/api/*`` route is protected.
-"""
+"""Constant-time API authentication for the repo-viz service."""
 
 from __future__ import annotations
 
