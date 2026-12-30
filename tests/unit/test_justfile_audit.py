@@ -53,3 +53,25 @@ def test_audit_justfile_dump_detects_duplicates_naming_docs_and_lifecycles() -> 
     md = render_justfile_audit_markdown(report)
     assert "# Justfile Audit:" in md
     assert "cto-review-close, review-close" in md
+
+
+def test_audit_justfile_dump_detects_semantic_fleet_cli_twins() -> None:
+    dump = {
+        "recipes": {
+            "review-show": {
+                "doc": "Show review",
+                "private": False,
+                "parameters": [{"name": "ID"}],
+                "body": ["#!/bin/bash", "set -euo pipefail", 'uv run fleet-ops review show --work-item-id "{{ID}}"'],
+            },
+            "cto-review-show": {
+                "doc": "Show review",
+                "private": True,
+                "parameters": [{"name": "work_item_id"}],
+                "body": ["uv run python -m fleet_ops.cli.app_factory review show --work-item-id '{{ work_item_id }}'"],
+            },
+        }
+    }
+    report = audit_justfile_dump(dump, repo_root=Path("/tmp/fake-repo"))
+    assert len(report["uniqueness_duplicates"]) == 1
+    assert sorted(report["uniqueness_duplicates"][0]["recipes"]) == ["cto-review-show", "review-show"]

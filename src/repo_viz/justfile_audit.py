@@ -65,7 +65,15 @@ def _flatten_body(recipe: dict[str, Any]) -> str:
         elif isinstance(line, list):
             parts.extend(str(tok) for tok in line)
     raw = " ".join(parts)
+    raw = re.sub(r"#!/usr/bin/env\s+\S+|#!/bin/bash|set\s+-[a-z]+(?:\s+pipefail)?", " ", raw)
+    raw = re.sub(
+        r"\buv run\s+(?:fleet-ops|python3?\s+-m\s+fleet_ops\.cli\.app_factory)\b",
+        "<fleet-cli>",
+        raw,
+    )
     raw = re.sub(r"\b(uv run|just -f \S+|python3? -m \S+)\b", "<runner>", raw)
+    raw = re.sub(r"\{\{[^}]+\}\}|\['variable',\s*'[^']+'\]", "<arg>", raw)
+    raw = re.sub(r"['\"]", "", raw)
     return re.sub(r"\s+", " ", raw).strip()
 
 
