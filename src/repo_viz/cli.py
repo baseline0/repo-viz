@@ -12,6 +12,7 @@
   under the fleet state root unless ``--no-cache`` is given.
 - ``review_digests`` — emit canonical review digests for stored structural artifacts.
 - ``workflows`` — audit paved-road CLIs, de facto callers, and workflow drift.
+- ``config_env_graph`` — static-only host-config contention and env-var coupling graph.
 - ``serve`` — block on the built viewer's static server.
 """
 
@@ -422,6 +423,38 @@ def workflows(
         )
     with command_output(emit_json) as out_stream:
         out_stream.echo(rendered_md)
+        out_stream.data = payload
+    return payload
+
+
+@app.command("config-env-graph")
+def config_env_graph(
+    repo: Path = typer.Option(..., "--repo", help="Repository checkout to scan"),
+    output_format: str = typer.Option("json", "--format", help="Output format: json or d2"),
+    out: str = typer.Option("", "--out", help="Optional output file path"),
+    json_output: bool = JsonOption,
+) -> dict[str, Any]:
+    """Scan a repository static-only for host-config contention and env-var coupling."""
+    from repo_viz.config_env_graph import analyze_config_env_graph, render_config_env_graph_d2
+
+    if output_format not in {"json", "d2"}:
+        raise typer.BadParameter("format must be json or d2")
+
+    report = analyze_config_env_graph(Path(repo))
+    payload = report.to_dict()
+    rendered = (
+        json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        if output_format == "json"
+        else render_config_env_graph_d2(report)
+    )
+    if out:
+        out_path = Path(out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+    emit_json = json_output or output_format == "json"
+    with command_output(emit_json) as out_stream:
+        summary = f"{report.counts['targets']} targets, {report.counts['env_vars']} env vars"
+        out_stream.echo(rendered if output_format == "d2" else summary)
         out_stream.data = payload
     return payload
 
