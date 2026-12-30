@@ -21,6 +21,7 @@ import os
 import posixpath
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -39,6 +40,8 @@ _SHELL_BRACED_RE = re.compile(r"\$\{([A-Z][A-Z0-9_]{2,})\}")
 _SHELL_BARE_RE = re.compile(r"(?<![A-Za-z0-9_{])\$([A-Z][A-Z0-9_]{2,})\b")
 _SHELL_EXPORT_RE = re.compile(r"^(?:export\s+)?([A-Z][A-Z0-9_]{2,})\s*:?=")
 _SHELL_UNSET_RE = re.compile(r"^unset\s+(.+)$")
+_SHELL_ASSIGN_RE = re.compile(r"^(?:(?:export|local|readonly|declare)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+_SHELL_EXPANSION_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 _KEY_SUFFIXES = ("_API_KEY", "_KEY", "_ENV", "_TOKEN")
 
 _NOISE_ENV = frozenset({"PATH", "HOME", "USER", "PWD", "SHELL", "TERM", "PYTHONPATH", "TMPDIR"})
@@ -232,6 +235,158 @@ def _build_parents(tree: ast.AST) -> dict[ast.AST, ast.AST]:
     return parents
 
 
+def _iter_function_params(func: ast.FunctionDef | ast.AsyncFunctionDef) -> list[tuple[str, ast.AST | None]]:
+    params: list[tuple[str, ast.AST | None]] = []
+    seen: set[str] = set()
+    positional: list[ast.arg] = list(getattr(func.args, "posonlyargs", []))
+    positional.extend(func.args.args)
+    defaults = list(func.args.defaults)
+    default_offset = len(positional) - len(defaults)
+    for index, arg in enumerate(positional):
+        if arg.arg in seen:
+            continue
+        seen.add(arg.arg)
+        default = defaults[index - default_offset] if index >= default_offset else None
+        params.append((arg.arg, default))
+    for index, arg in enumerate(func.args.kwonlyargs):
+        if arg.arg in seen:
+            continue
+        seen.add(arg.arg)
+        kw_default = func.args.kw_defaults[index] if index < len(func.args.kw_defaults) else None
+        params.append((arg.arg, kw_default))
+    for arg in (func.args.vararg, func.args.kwarg):
+        if arg is not None and arg.arg not in seen:
+            seen.add(arg.arg)
+            params.append((arg.arg, None))
+    return params
+
+
+def _collect_py_functions(tree: ast.AST) -> dict[ast.AST, ast.FunctionDef | ast.AsyncFunctionDef]:
+    funcs: dict[ast.AST, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            funcs.setdefault(node, node)
+    return funcs
+
+
+def _enclosing_py_function(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> ast.AST | None:
+    current: ast.AST | None = node
+    while current is not None:
+        parent = parents.get(current)
+        if parent is None:
+            return None
+        if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return parent
+        if isinstance(parent, ast.Module):
+            return None
+        current = parent
+    return None
+
+
+def _py_call_callee_name(call: ast.Call) -> str | None:
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    return None
+
+
+def _py_call_param_map(call: ast.Call, param_names: list[str]) -> list[tuple[ast.AST, str | None]]:
+    mapping: list[tuple[ast.AST, str | None]] = []
+    for position, arg in enumerate(call.args):
+        mapping.append((arg, param_names[position] if position < len(param_names) else None))
+    for keyword in call.keywords:
+        mapping.append((keyword.value, keyword.arg))
+    return mapping
+
+
+def _py_default_targets(
+    default: ast.AST | None,
+    name_targets: Callable[[str], set[str]],
+) -> set[str]:
+    if default is None:
+        return set()
+    if isinstance(default, ast.Name):
+        return name_targets(default.id)
+    if isinstance(default, ast.Call):
+        dotted = _dotted_expr(default.func)
+        if dotted in {"typer.Option", "typer.Argument"} and default.args:
+            first = default.args[0]
+            if isinstance(first, ast.Name):
+                return name_targets(first.id)
+    return set()
+
+
+def _propagate_param_targets(
+    tree: ast.AST,
+    parents: dict[ast.AST, ast.AST],
+    module_aliases: dict[str, list[tuple[str, int]]],
+    external_aliases: dict[str, set[str]],
+) -> dict[tuple[ast.AST, str], set[str]]:
+    funcs = _collect_py_functions(tree)
+    funcs_by_name: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for func in funcs.values():
+        funcs_by_name.setdefault(func.name, func)
+
+    def name_targets(name: str) -> set[str]:
+        if name in module_aliases:
+            return {target for target, _line in module_aliases[name]}
+        return set(external_aliases.get(name, ()))
+
+    param_targets: dict[tuple[ast.AST, str], set[str]] = defaultdict(set)
+
+    for func in funcs.values():
+        for pname, default in _iter_function_params(func):
+            targets = _py_default_targets(default, name_targets)
+            if targets:
+                param_targets[(func, pname)] |= targets
+
+    changed = True
+    rounds = 0
+    while changed and rounds < 20:
+        changed = False
+        rounds += 1
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            callee_name = _py_call_callee_name(node)
+            callee = funcs_by_name.get(callee_name) if callee_name else None
+            if callee is None:
+                continue
+            param_names = [p for p, _ in _iter_function_params(callee)]
+            caller = _enclosing_py_function(node, parents)
+            for arg, pname in _py_call_param_map(node, param_names):
+                if pname is None:
+                    continue
+                arg_targets: set[str] = set()
+                if isinstance(arg, ast.Name):
+                    arg_targets |= name_targets(arg.id)
+                    if not arg_targets and caller is not None:
+                        arg_targets |= param_targets.get((caller, arg.id), set())
+                if arg_targets:
+                    key = (callee, pname)
+                    before = len(param_targets[key])
+                    param_targets[key] |= arg_targets
+                    if len(param_targets[key]) != before:
+                        changed = True
+    return param_targets
+
+
+def _param_target_edges(
+    param_targets: dict[tuple[ast.AST, str], set[str]],
+    is_verifier: bool,
+    parents: dict[ast.AST, ast.AST],
+    rel_path: str,
+    add_edge: Callable[[str, int, TargetRole], None],
+) -> None:
+    for (func, pname), targets in param_targets.items():
+        for t in targets:
+            for node in ast.walk(func):
+                if isinstance(node, ast.Name) and node.id == pname and isinstance(node.ctx, ast.Load):
+                    role = "verify" if is_verifier else _classify_python_target(node, parents)
+                    add_edge(t, node.lineno, role)
+
+
 def _open_call_role(call: ast.Call, mode_index: int) -> TargetRole:
     mode = ""
     if len(call.args) > mode_index:
@@ -286,9 +441,34 @@ def _classify_python_target(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> T
     return "read"
 
 
-def _collect_target_occurrences(tree: ast.AST, parents: dict[ast.AST, ast.AST]) -> list[tuple[ast.expr, str]]:
+def _collect_docstring_node_ids(tree: ast.AST) -> set[int]:
+    """Collect ids of Expr nodes that are docstrings (first statement of Module/Function/Class bodies)."""
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            body = getattr(node, "body", None)
+            if not body:
+                continue
+            first = body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                ids.add(id(first))
+                ids.add(id(first.value))
+    return ids
+
+
+def _collect_target_occurrences(
+    tree: ast.AST,
+    parents: dict[ast.AST, ast.AST],
+    skip_ids: set[int] | None = None,
+) -> list[tuple[ast.expr, str]]:
     occurrences: list[tuple[ast.expr, str]] = []
     for node in ast.walk(tree):
+        if skip_ids is not None and id(node) in skip_ids:
+            continue
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             for match in _HOST_PATH_RE.finditer(node.value):
                 target = _normalize_target(match.group(0))
@@ -346,8 +526,11 @@ def _scan_python_env(
     refs: list[EnvVarRef],
     shadow_chains: list[ShadowChain],
     seen: set[tuple[Any, ...]],
+    skip_ids: set[int] | None = None,
 ) -> None:
     for node in ast.walk(tree):
+        if skip_ids is not None and id(node) in skip_ids:
+            continue
         if isinstance(node, ast.Subscript) and _dotted_expr(node.value) in {"os.environ", "environ"}:
             name = _const_str(node.slice)
             if name:
@@ -423,6 +606,7 @@ def _scan_python_env(
 def _scan_python_file(
     rel_path: str,
     source: str,
+    external_aliases: dict[str, set[str]] | None = None,
 ) -> tuple[list[ConfigTargetEdge], list[EnvVarRef], list[ShadowChain], list[ParseWarning]]:
     try:
         tree = ast.parse(source)
@@ -433,11 +617,12 @@ def _scan_python_file(
 
     parents = _build_parents(tree)
     is_verifier = _is_verifier_path(rel_path)
+    docstring_ids = _collect_docstring_node_ids(tree)
 
     # Map alias variable -> (target, assignment line) and remember which occurrence nodes are consumed.
     aliases: dict[str, list[tuple[str, int]]] = defaultdict(list)
     consumed: set[int] = set()
-    occurrences = _collect_target_occurrences(tree, parents)
+    occurrences = _collect_target_occurrences(tree, parents, skip_ids=docstring_ids)
     for node, target in occurrences:
         alias, assign_node = _assignment_alias(node, parents)
         if alias is not None and assign_node is not None:
@@ -465,11 +650,56 @@ def _scan_python_file(
             for target, _assign_line in aliases[node.id]:
                 _add_edge(target, node.lineno, role)
 
+    # Propagate module/imported path aliases through function defaults and helper call sites,
+    # then emit edges wherever a parameter bound to a host target is loaded inside its function.
+    param_targets = _propagate_param_targets(tree, parents, aliases, external_aliases or {})
+    _param_target_edges(param_targets, is_verifier, parents, rel_path, _add_edge)
+
     env_refs: list[EnvVarRef] = []
     shadow_chains: list[ShadowChain] = []
     seen_env: set[tuple[Any, ...]] = set()
-    _scan_python_env(rel_path, tree, env_refs, shadow_chains, seen_env)
+    _scan_python_env(rel_path, tree, env_refs, shadow_chains, seen_env, skip_ids=docstring_ids)
     return edges, env_refs, shadow_chains, []
+
+
+def _shell_expand_value(value: str, env: dict[str, str]) -> str:
+    """Expand $VAR, ${VAR}, ${VAR:-default} references in a shell string using env mapping."""
+
+    def repl(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            name = match.group(1)
+            default = match.group(2)
+            resolved = env.get(name)
+            if resolved not in (None, ""):
+                return resolved
+            if default is not None:
+                return default
+            return ""
+        name = match.group(3)
+        resolved = env.get(name)
+        if resolved not in (None, ""):
+            return resolved
+        return ""
+
+    current = value
+    for _ in range(10):
+        new = _SHELL_EXPANSION_RE.sub(repl, current)
+        if new == current:
+            break
+        current = new
+    return current
+
+
+def _shell_target_role_for_var(line: str, var_name: str, command: str) -> TargetRole:
+    """Determine role for a variable reference based on command context."""
+    if command in _SHELL_WRITE_CMDS:
+        return "write"
+    if command in _SHELL_MOVING_CMDS:
+        tokens = line.strip().lstrip("@-").split()
+        for index, token in enumerate(tokens):
+            if var_name in token:
+                return "write" if index > 1 else "read"
+    return "read"
 
 
 def _shell_target_role(line: str, match_start: int) -> TargetRole:
@@ -501,11 +731,57 @@ def _scan_shell_file(
     env_refs: list[EnvVarRef] = []
     seen_env: set[tuple[Any, ...]] = set()
 
+    # Pass 1: collect raw variable assignments.
+    raw_vars: dict[str, str] = {}
+    var_lines: dict[str, int] = {}
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        assign_match = _SHELL_ASSIGN_RE.match(line)
+        if assign_match:
+            name = assign_match.group(1)
+            value = assign_match.group(2).strip()
+            if (value.startswith('"') and value.endswith('"')) or (value.startswith("'") and value.endswith("'")):
+                value = value[1:-1]
+            raw_vars[name] = value
+            var_lines[name] = lineno
+
+    # Pass 2: iteratively expand variable values until stable.
+    # Expansion uses only already-expanded variables, so self-referential
+    # defaults (e.g. ``VAR="${VAR:-...}"``) do not compound the string.
+    env: dict[str, str] = {"HOME": "~"}
+    for _ in range(5):
+        new_env = {name: _shell_expand_value(value, env) for name, value in raw_vars.items()}
+        updated = {"HOME": "~", **new_env}
+        if updated == env:
+            break
+        env = updated
+
+    # Identify which resolved variables point to host targets.
+    var_targets: dict[str, str] = {}
+    for name, value in env.items():
+        for match in _HOST_PATH_RE.finditer(value):
+            target = _normalize_target(match.group(0))
+            if target is not None and _is_host_target(target):
+                var_targets[name] = target
+                break
+
+    # Emit read edges at assignment lines for vars that resolve to host targets.
+    for name, target in var_targets.items():
+        if name in var_lines:
+            key = (target, rel_path, var_lines[name], "read")
+            if key not in edge_seen:
+                edge_seen.add(key)
+                edges.append(ConfigTargetEdge(target=target, file_path=rel_path, line=var_lines[name], role="read"))
+
+    # Pass 3: scan lines for host path literals, env var refs, and variable-target references.
     for lineno, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
 
+        # Host path literals (existing logic)
         for match in _HOST_PATH_RE.finditer(line):
             target = _normalize_target(match.group(0))
             if target is None or not _is_host_target(target):
@@ -515,6 +791,21 @@ def _scan_shell_file(
             if key not in edge_seen:
                 edge_seen.add(key)
                 edges.append(ConfigTargetEdge(target=target, file_path=rel_path, line=lineno, role=role))
+
+        # Variable references that resolve to host targets
+        for match in _SHELL_EXPANSION_RE.finditer(line):
+            var_name = match.group(1) or match.group(3)
+            if var_name in var_targets:
+                target = var_targets[var_name]
+                tokens = line.strip().lstrip("@-").split()
+                command = posixpath.basename(tokens[0]) if tokens else ""
+                if command in {"sudo", "env"} and len(tokens) > 1:
+                    command = posixpath.basename(tokens[1])
+                role = "verify" if is_verifier else _shell_target_role_for_var(line, var_name, command)
+                key = (target, rel_path, lineno, role)
+                if key not in edge_seen:
+                    edge_seen.add(key)
+                    edges.append(ConfigTargetEdge(target=target, file_path=rel_path, line=lineno, role=role))
 
         export_match = _SHELL_EXPORT_RE.match(line)
         if export_match:
@@ -577,7 +868,66 @@ def _iter_scan_files(repo_root: Path) -> list[tuple[str, str]]:
     return found
 
 
-def analyze_config_env_graph(repo_root: Path) -> ConfigEnvGraphReport:
+def _target_kind(target: str) -> str:
+    """Classify a host target as config (user-tweakable) or state (runtime artifacts)."""
+    if (
+        target in {"~/.config", "~/.local/share"}
+        or target.startswith("~/.config/")
+        or target.startswith("~/.local/share/")
+    ):
+        return "config"
+    return "state"
+
+
+def _collapse_directory_prefixes(targets: set[str]) -> set[str]:
+    """Drop directory targets that are strict path prefixes of a more specific file target."""
+    ordered = sorted(targets, key=len, reverse=True)
+    kept: set[str] = set()
+    for target in ordered:
+        prefix = target.rstrip("/")
+        if any(other != target and other.startswith(prefix + "/") for other in ordered):
+            continue
+        kept.add(target)
+    return kept
+
+
+def _collect_module_aliases(repo_root: Path, python_rels: list[str]) -> dict[str, dict[str, set[str]]]:
+    """Collect host-path aliases exported by each python module: {module_name: {alias: targets}}."""
+    module_aliases: dict[str, dict[str, set[str]]] = {}
+    for rel_path in python_rels:
+        try:
+            source = (repo_root / rel_path).read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(source)
+        except (OSError, SyntaxError, ValueError):
+            continue
+        parents = _build_parents(tree)
+        docstring_ids = _collect_docstring_node_ids(tree)
+        aliases: dict[str, set[str]] = defaultdict(set)
+        for node, target in _collect_target_occurrences(tree, parents, skip_ids=docstring_ids):
+            alias, _assign_node = _assignment_alias(node, parents)
+            if alias is not None:
+                aliases[alias].add(target)
+        if aliases:
+            module_aliases[Path(rel_path).stem] = {name: set(targets) for name, targets in aliases.items()}
+    return module_aliases
+
+
+def _external_aliases_for(tree: ast.AST, module_aliases: dict[str, dict[str, set[str]]]) -> dict[str, set[str]]:
+    """Map imported names to their source module's host-path aliases."""
+    external: dict[str, set[str]] = defaultdict(set)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or not node.module:
+            continue
+        source_aliases = module_aliases.get(node.module)
+        if not source_aliases:
+            continue
+        for alias in node.names:
+            if alias.name in source_aliases:
+                external[alias.asname or alias.name] |= set(source_aliases[alias.name])
+    return dict(external)
+
+
+def analyze_config_env_graph(repo_root: Path, include_state: bool = False) -> ConfigEnvGraphReport:
     """Scan ``repo_root`` statically for host-config contention and env-var coupling."""
     resolved = repo_root.resolve()
     target_edges: list[ConfigTargetEdge] = []
@@ -585,13 +935,23 @@ def analyze_config_env_graph(repo_root: Path) -> ConfigEnvGraphReport:
     shadow_chains: list[ShadowChain] = []
     parse_warnings: list[ParseWarning] = []
 
-    for rel_path, kind in _iter_scan_files(resolved):
+    files = _iter_scan_files(resolved)
+    python_rels = [rel for rel, kind in files if kind == "python"]
+    module_aliases = _collect_module_aliases(resolved, python_rels)
+
+    for rel_path, kind in files:
         try:
             source = (resolved / rel_path).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         if kind == "python":
-            edges, refs, shadows, warnings = _scan_python_file(rel_path, source)
+            external_aliases: dict[str, set[str]] = {}
+            try:
+                tree = ast.parse(source)
+                external_aliases = _external_aliases_for(tree, module_aliases)
+            except (SyntaxError, ValueError):
+                pass
+            edges, refs, shadows, warnings = _scan_python_file(rel_path, source, external_aliases)
             target_edges.extend(edges)
             env_refs.extend(refs)
             shadow_chains.extend(shadows)
@@ -611,9 +971,14 @@ def analyze_config_env_graph(repo_root: Path) -> ConfigEnvGraphReport:
     for edge in target_edges:
         edges_by_target[edge.target].append(edge)
 
+    finding_targets = {t for t in edges_by_target if include_state or _target_kind(t) == "config"}
+    collapsed_targets = _collapse_directory_prefixes(finding_targets)
+
     multi_writer_targets: list[MultiWriterTarget] = []
     unverified_targets: list[UnverifiedTarget] = []
     for target in sorted(edges_by_target):
+        if target not in collapsed_targets:
+            continue
         group_edges = edges_by_target[target]
         writers = sorted({edge.file_path for edge in group_edges if edge.role == "write"})
         verifiers = sorted({edge.file_path for edge in group_edges if edge.role == "verify"})

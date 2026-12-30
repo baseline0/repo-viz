@@ -431,6 +431,9 @@ def workflows(
 def config_env_graph(
     repo: Path = typer.Option(..., "--repo", help="Repository checkout to scan"),
     output_format: str = typer.Option("json", "--format", help="Output format: json or d2"),
+    include_state: bool = typer.Option(
+        False, "--include-state", help="Include state/log targets (default: config targets only)"
+    ),
     out: str = typer.Option("", "--out", help="Optional output file path"),
     json_output: bool = JsonOption,
 ) -> dict[str, Any]:
@@ -440,7 +443,7 @@ def config_env_graph(
     if output_format not in {"json", "d2"}:
         raise typer.BadParameter("format must be json or d2")
 
-    report = analyze_config_env_graph(Path(repo))
+    report = analyze_config_env_graph(Path(repo), include_state=include_state)
     payload = report.to_dict()
     rendered = (
         json.dumps(payload, indent=2, sort_keys=True) + "\n"

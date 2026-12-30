@@ -189,3 +189,137 @@ def test_cli_supports_json_d2_and_out(tmp_path: Path) -> None:
     assert "targets:" in d2_result.output
     assert out_path.read_text(encoding="utf-8").rstrip("\n") == d2_result.output.rstrip("\n")
     assert "~/.config/app/app.jsonc" in out_path.read_text(encoding="utf-8")
+
+
+PARAM_SETUP_APP = """import typer
+from pathlib import Path
+
+DEFAULT_CONFIG_PATH = Path.home() / ".config" / "kilo" / "kilo.jsonc"
+
+app = typer.Typer()
+
+
+@app.command("apply")
+def apply_cmd(
+    config_path: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config"),
+):
+    apply_setup(config_path=config_path)
+
+
+def apply_setup(config_path: Path = DEFAULT_CONFIG_PATH):
+    _atomic_write_json(config_path, {})
+
+
+def _atomic_write_json(path: Path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text("{}")
+    tmp.replace(path)
+    path.chmod(0o600)
+"""
+
+PROFILE_SH = """#!/usr/bin/env bash
+CONFIG_DIR="${KILO_CONFIG_DIR:-$HOME/.config/kilo}"
+CONFIG="$CONFIG_DIR/kilo.jsonc"
+
+mkdir -p "$CONFIG_DIR"
+staged="$(mktemp)"
+mv "$staged" "$CONFIG"
+"""
+
+
+def test_parameter_propagation_and_shell_indirection_multi_writer(tmp_path: Path) -> None:
+    (tmp_path / "setup_app.py").write_text(PARAM_SETUP_APP, encoding="utf-8")
+    (tmp_path / "profile.sh").write_text(PROFILE_SH, encoding="utf-8")
+
+    report = analyze_config_env_graph(tmp_path)
+
+    targets = {e.target for e in report.target_edges}
+    assert "~/.config/kilo/kilo.jsonc" in targets
+
+    kilo_edges = [e for e in report.target_edges if e.target == "~/.config/kilo/kilo.jsonc"]
+    writers = {e.file_path for e in kilo_edges if e.role == "write"}
+    assert writers == {"setup_app.py", "profile.sh"}
+    assert any(e.file_path == "setup_app.py" and e.role == "write" for e in kilo_edges), (
+        "path param propagated through helper writes kilo.jsonc"
+    )
+    assert any(e.file_path == "profile.sh" and e.role == "write" for e in kilo_edges), (
+        "$CONFIG indirection resolved kilo.jsonc write edge"
+    )
+
+    multi = {f.target: f.writers for f in report.multi_writer_targets}
+    assert multi["~/.config/kilo/kilo.jsonc"] == ["profile.sh", "setup_app.py"]
+
+
+CROSS_FILE_IMPORTER = """from pathlib import Path
+from setup_kilo_config import DEFAULT_CONFIG_PATH
+
+app = typer.Typer()
+
+
+@app.command("apply")
+def apply_cmd(
+    config_path: Path = DEFAULT_CONFIG_PATH,
+):
+    config_path.write_text("{}", encoding="utf-8")
+"""
+
+
+def test_cross_file_import_alias_param_edges(tmp_path: Path) -> None:
+    (tmp_path / "setup_kilo_config.py").write_text(
+        "from pathlib import Path\n\n"
+        'DEFAULT_CONFIG_PATH = Path.home() / ".config" / "kilo" / "kilo.jsonc"\n\n\n'
+        "def load_default() -> str:\n"
+        '    return DEFAULT_CONFIG_PATH.read_text(encoding="utf-8")\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "importer.py").write_text(CROSS_FILE_IMPORTER, encoding="utf-8")
+
+    report = analyze_config_env_graph(tmp_path)
+
+    edges = [e for e in report.target_edges if e.target == "~/.config/kilo/kilo.jsonc"]
+    roles = {(e.file_path, e.role) for e in edges}
+    assert ("setup_kilo_config.py", "read") in roles
+    assert ("importer.py", "write") in roles
+
+
+def test_docstring_only_target_yields_no_edges(tmp_path: Path) -> None:
+    source = '''"""Path.home() / \".config\" / \"kilo\" / \"kilo.jsonc\" is documented here."""
+import os
+
+
+def main() -> None:
+    """Kilo config at ~/.config/kilo/kilo.jsonc."""
+
+    os.makedirs(Path.home() / ".config" / "kilo", exist_ok=True)
+'''
+    (tmp_path / "docstring_only.py").write_text(source, encoding="utf-8")
+    report = analyze_config_env_graph(tmp_path)
+    edges = [e for e in report.target_edges if e.target == "~/.config/kilo/kilo.jsonc"]
+    assert edges == [], f"docstring targets must not yield edges: {edges}"
+
+
+def test_state_targets_are_filtered_by_default(tmp_path: Path) -> None:
+    (tmp_path / "cron_app.py").write_text(
+        'from pathlib import Path\nLOG = Path.home() / ".fleet" / "logs" / "cron.log"\nLOG.write_text("x")\n',
+        encoding="utf-8",
+    )
+    report = analyze_config_env_graph(tmp_path)
+    assert [u.target for u in report.unverified_targets] == []
+    assert [m.target for m in report.multi_writer_targets] == []
+
+    state_report = analyze_config_env_graph(tmp_path, include_state=True)
+    assert [u.target for u in state_report.unverified_targets] == ["~/.fleet/logs/cron.log"]
+    assert any(e.target == "~/.fleet/logs/cron.log" for e in state_report.target_edges)
+
+
+SYMLINK_APP = (
+    """from pathlib import Path\nCONFIG = Path.home() / ".config" / "kilo" / "kilo.jsonc"\nCONFIG.write_text("{}")\n"""
+)
+
+
+def test_symlinks_are_skipped(tmp_path: Path) -> None:
+    (tmp_path / "real.py").write_text(SYMLINK_APP, encoding="utf-8")
+    (tmp_path / "linked.py").symlink_to(tmp_path / "real.py")
+    report = analyze_config_env_graph(tmp_path)
+    assert {e.file_path for e in report.target_edges} == {"real.py"}
