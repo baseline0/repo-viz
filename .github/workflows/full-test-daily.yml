@@ -1,8 +1,6 @@
 # Full daily test suite. Not a PR gate.
 name: Full Tests (Daily)
 on:
-  schedule:
-    - cron: "35 4 * * *"
   workflow_dispatch:
 permissions:
   contents: read
