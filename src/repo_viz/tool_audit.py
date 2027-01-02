@@ -32,7 +32,11 @@ SKIP_DIRS = frozenset(
 )
 
 SCAN_EXTS = frozenset({".py", ".toml", ".yaml", ".yml", ".json", ".sh", ".md", ".just"})
+CODE_SCAN_EXTS = frozenset({".py", ".toml"})
 SCAN_NAMES = frozenset({"justfile", "Justfile", "Makefile", "Dockerfile"})
+CODE_SCAN_NAMES = frozenset({"justfile", "Justfile"})
+FLEET_EXCLUDE_PREFIXES = ("fleet-",)
+FLEET_EXCLUDE_NAMES = frozenset({"infrastructure", "portfolio-ops"})
 MAX_SCAN_BYTES = 512_000
 
 CommitReader = Callable[[Path], tuple[str, int | None]]
@@ -115,7 +119,18 @@ def extract_search_tokens(repo: Path) -> set[str]:
     return tokens
 
 
-def find_cross_repo_callers(root: Path, target_repos: list[Path]) -> dict[str, list[str]]:
+def is_fleet_infra_repo(name: str) -> bool:
+    """Return True if ``name`` is a fleet orchestration/registry repo rather than a product caller."""
+    return name in FLEET_EXCLUDE_NAMES or name.startswith(FLEET_EXCLUDE_PREFIXES)
+
+
+def find_cross_repo_callers(
+    root: Path,
+    target_repos: list[Path],
+    *,
+    exclude_fleet: bool = False,
+    code_only: bool = False,
+) -> dict[str, list[str]]:
     """Scan sibling directories in ``root`` for references to each target repo."""
     patterns = {
         repo.name: re.compile(r"\b(" + "|".join(re.escape(t) for t in sorted(extract_search_tokens(repo))) + r")\b")
@@ -124,15 +139,23 @@ def find_cross_repo_callers(root: Path, target_repos: list[Path]) -> dict[str, l
     callers: dict[str, set[str]] = {repo.name: set() for repo in target_repos}
 
     sibling_dirs = [
-        p for p in sorted(root.iterdir()) if p.is_dir() and p.name not in SKIP_DIRS and not p.name.startswith(".")
+        p
+        for p in sorted(root.iterdir())
+        if p.is_dir()
+        and p.name not in SKIP_DIRS
+        and not p.name.startswith(".")
+        and not (exclude_fleet and is_fleet_infra_repo(p.name))
     ]
+
+    allowed_exts = CODE_SCAN_EXTS if code_only else SCAN_EXTS
+    allowed_names = CODE_SCAN_NAMES if code_only else SCAN_NAMES
 
     for sibling in sibling_dirs:
         for file_path in sibling.rglob("*"):
             rel_parts = file_path.relative_to(sibling).parts
             if any(part in SKIP_DIRS for part in rel_parts):
                 continue
-            if file_path.suffix not in SCAN_EXTS and file_path.name not in SCAN_NAMES:
+            if file_path.suffix not in allowed_exts and file_path.name not in allowed_names:
                 continue
             try:
                 if not file_path.is_file() or file_path.stat().st_size > MAX_SCAN_BYTES:
@@ -173,6 +196,8 @@ def audit_tool_repos(
     prefix: str = "tool-",
     stale_days: int = 60,
     small_loc: int = 500,
+    exclude_fleet: bool = False,
+    code_only: bool = False,
     commit_reader: CommitReader = get_last_commit,
 ) -> list[RepoReport]:
     """Score all directories under ``root`` matching ``prefix``."""
@@ -181,7 +206,7 @@ def audit_tool_repos(
     if not target_repos:
         return []
 
-    caller_map = find_cross_repo_callers(resolved, target_repos)
+    caller_map = find_cross_repo_callers(resolved, target_repos, exclude_fleet=exclude_fleet, code_only=code_only)
     reports: list[RepoReport] = []
     for repo in target_repos:
         last_commit, days_ago = commit_reader(repo)

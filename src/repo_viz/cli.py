@@ -494,13 +494,26 @@ def tool_audit(
     prefix: str = typer.Option("tool-", "--prefix", help="Directory prefix to score"),
     stale_days: int = typer.Option(60, "--stale-days", min=0, help="Days since last commit to flag as stale"),
     small_loc: int = typer.Option(500, "--small-loc", min=0, help="Python LOC threshold for merge candidates"),
+    exclude_fleet: bool = typer.Option(
+        False, "--exclude-fleet", help="Ignore fleet-*, infrastructure, and portfolio-ops callers"
+    ),
+    code_only: bool = typer.Option(
+        False, "--code-only", help="Scan .py, pyproject.toml, and justfile only (skip docs/manifests)"
+    ),
     json_output: bool = JsonOption,
 ) -> list[dict[str, Any]]:
     """Score matching repos on recency, Python LOC, and cross-repo callers."""
     from repo_viz.tool_audit import audit_tool_repos, render_tool_audit_table
 
     resolved = (Path(root) if root else Path.home() / "projects").expanduser().resolve()
-    reports = audit_tool_repos(resolved, prefix=prefix, stale_days=stale_days, small_loc=small_loc)
+    reports = audit_tool_repos(
+        resolved,
+        prefix=prefix,
+        stale_days=stale_days,
+        small_loc=small_loc,
+        exclude_fleet=exclude_fleet,
+        code_only=code_only,
+    )
     if not reports:
         raise typer.BadParameter(f"No directories starting with '{prefix}' found in {resolved}")
 

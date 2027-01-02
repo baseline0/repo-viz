@@ -9,6 +9,7 @@ from repo_viz.tool_audit import (
     RepoReport,
     classify_repo,
     extract_search_tokens,
+    is_fleet_infra_repo,
     render_tool_audit_table,
 )
 
@@ -61,3 +62,12 @@ def test_render_tool_audit_table_formats_rows_and_caller_overflow() -> None:
     assert "tool-old" in rendered
     assert "ARCHIVE?" in rendered
     assert isinstance(MagicMock(), MagicMock)
+
+
+def test_is_fleet_infra_repo_matches_fleet_infrastructure_and_portfolio_ops() -> None:
+    assert is_fleet_infra_repo("fleet-ops") is True
+    assert is_fleet_infra_repo("fleet-base") is True
+    assert is_fleet_infra_repo("infrastructure") is True
+    assert is_fleet_infra_repo("portfolio-ops") is True
+    assert is_fleet_infra_repo("book-hinges") is False
+    assert is_fleet_infra_repo("applications") is False
