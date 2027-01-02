@@ -27,7 +27,7 @@ class CommandOutput:
 
     json_output: bool
     lines: list[str] = field(default_factory=list)
-    data: dict[str, Any] = field(default_factory=dict)
+    data: Any = field(default_factory=dict)
 
     def echo(self, message: str) -> None:
         """Record a human-readable line."""
