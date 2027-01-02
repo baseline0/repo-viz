@@ -488,5 +488,29 @@ def config_env_graph(
     return payload
 
 
+@app.command("tool-audit")
+def tool_audit(
+    root: str = typer.Option("", "--root", help="Root projects directory (defaults to ~/projects)"),
+    prefix: str = typer.Option("tool-", "--prefix", help="Directory prefix to score"),
+    stale_days: int = typer.Option(60, "--stale-days", min=0, help="Days since last commit to flag as stale"),
+    small_loc: int = typer.Option(500, "--small-loc", min=0, help="Python LOC threshold for merge candidates"),
+    json_output: bool = JsonOption,
+) -> list[dict[str, Any]]:
+    """Score matching repos on recency, Python LOC, and cross-repo callers."""
+    from repo_viz.tool_audit import audit_tool_repos, render_tool_audit_table
+
+    resolved = (Path(root) if root else Path.home() / "projects").expanduser().resolve()
+    reports = audit_tool_repos(resolved, prefix=prefix, stale_days=stale_days, small_loc=small_loc)
+    if not reports:
+        raise typer.BadParameter(f"No directories starting with '{prefix}' found in {resolved}")
+
+    payload = [report.to_dict() for report in reports]
+    with command_output(json_output) as out_stream:
+        if not json_output:
+            out_stream.echo(render_tool_audit_table(reports, title=f"Repo Audit: {resolved}/{prefix}*"))
+        out_stream.data = payload
+    return payload
+
+
 if __name__ == "__main__":
     app()
